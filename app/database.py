@@ -206,6 +206,58 @@ def init_db() -> None:
 
         CREATE INDEX IF NOT EXISTS idx_topic_posts_cache_topic_id ON topic_posts_cache(topic_id);
 
+        -- v1.4.0 AI 刷微博：每个账号见过的帖子（去重 / 历史 / AI 评分）
+        CREATE TABLE IF NOT EXISTS browse_posts (
+            account_id   INTEGER NOT NULL,
+            mid          TEXT NOT NULL,
+            source       TEXT NOT NULL DEFAULT 'home',
+            payload      TEXT NOT NULL DEFAULT '{}',
+            ai_score     INTEGER NOT NULL DEFAULT 0,
+            ai_reason    TEXT NOT NULL DEFAULT '',
+            ai_tags      TEXT NOT NULL DEFAULT '',
+            first_seen   TEXT NOT NULL,
+            seen_at      TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (account_id, mid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_browse_posts_seen
+            ON browse_posts(account_id, first_seen);
+
+        -- v1.4.0 每个账号每个信息源的分页游标
+        CREATE TABLE IF NOT EXISTS browse_state (
+            account_id   INTEGER NOT NULL,
+            source       TEXT NOT NULL,
+            cursor       TEXT NOT NULL DEFAULT '',
+            meta         TEXT NOT NULL DEFAULT '',
+            updated_at   TEXT NOT NULL,
+            PRIMARY KEY (account_id, source)
+        );
+
+        -- v1.4.0 浏览过程中的互动（点赞 / 收藏），用于限频与审计
+        CREATE TABLE IF NOT EXISTS browse_actions (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id   INTEGER NOT NULL,
+            mid          TEXT NOT NULL,
+            action       TEXT NOT NULL,
+            ok           INTEGER NOT NULL DEFAULT 1,
+            message      TEXT NOT NULL DEFAULT '',
+            created_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_browse_actions_account
+            ON browse_actions(account_id, created_at);
+
+        -- v1.4.0 AI 早报 / 精选结果留档
+        CREATE TABLE IF NOT EXISTS browse_digests (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id   INTEGER NOT NULL,
+            source       TEXT NOT NULL DEFAULT '',
+            title        TEXT NOT NULL DEFAULT '',
+            summary      TEXT NOT NULL DEFAULT '',
+            meta         TEXT NOT NULL DEFAULT '',
+            created_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_browse_digests_account
+            ON browse_digests(account_id, created_at);
+
         """
     )
     conn.commit()
@@ -251,6 +303,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "push_enabled" not in all_topics_cols:
         conn.execute("ALTER TABLE all_topics ADD COLUMN push_enabled INTEGER NOT NULL DEFAULT 0")
         log.info("all_topics 表已迁移：新增 push_enabled 列")
+    # v1.4.0：修复历史版本把「100808+十六进制」超话 ID 截断成短串的问题。
+    if conn.execute("SELECT 1 FROM all_topics LIMIT 1").fetchone():
+        removed = conn.execute(
+            "DELETE FROM all_topics WHERE topic_id GLOB '100808[0-9]*' AND length(topic_id) < 20"
+        ).rowcount
+        if removed:
+            log.info("已清理 %d 条被截断的超话 ID 记录", removed)
+    conn.execute(
+        "UPDATE account_topic_selections SET topic_id=''"
+        " WHERE topic_id GLOB '100808[0-9]*' AND length(topic_id) < 20"
+    )
+    conn.execute(
+        "DELETE FROM topic_posts_cache WHERE topic_id GLOB '100808[0-9]*' AND length(topic_id) < 20"
+    )
     conn.commit()
 
 
@@ -1151,4 +1217,260 @@ def delete_topic_posts_cache(topic_id: str) -> None:
     """清除超话帖子缓存。"""
     conn = _get_conn()
     conn.execute("DELETE FROM topic_posts_cache WHERE topic_id = ?", (topic_id,))
+    conn.commit()
+
+
+# ========================= v1.4.0 AI 刷微博 =========================
+
+def save_browse_posts(account_id: int, source: str, posts: list[dict]) -> list[str]:
+    """保存浏览到的帖子，返回本次「首次见到」的 mid 列表。
+
+    已存在的帖子只刷新 payload 与来源，保留 first_seen，用于判断新内容。
+    """
+    if not posts:
+        return []
+    conn = _get_conn()
+    now = _now()
+    mids = [str(p.get("mid")) for p in posts if p.get("mid")]
+    existing = set()
+    if mids:
+        placeholders = ",".join("?" for _ in mids)
+        rows = conn.execute(
+            f"SELECT mid FROM browse_posts WHERE account_id = ? AND mid IN ({placeholders})",
+            (account_id, *mids),
+        ).fetchall()
+        existing = {row["mid"] for row in rows}
+    new_mids = [mid for mid in mids if mid not in existing]
+    with conn:
+        for post in posts:
+            mid = str(post.get("mid") or "")
+            if not mid:
+                continue
+            payload = json.dumps(post, ensure_ascii=False)
+            if mid in existing:
+                conn.execute(
+                    "UPDATE browse_posts SET payload = ?, source = ? WHERE account_id = ? AND mid = ?",
+                    (payload, source, account_id, mid),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO browse_posts (account_id, mid, source, payload, first_seen, seen_at)"
+                    " VALUES (?, ?, ?, ?, ?, '')",
+                    (account_id, mid, source, payload, now),
+                )
+    return new_mids
+
+
+def mark_browse_seen(account_id: int, mids: list[str]) -> int:
+    """把帖子标记为已展示给用户。"""
+    if not mids:
+        return 0
+    conn = _get_conn()
+    now = _now()
+    updated = 0
+    with conn:
+        for mid in mids:
+            cur = conn.execute(
+                "UPDATE browse_posts SET seen_at = ? WHERE account_id = ? AND mid = ? AND seen_at = ''",
+                (now, account_id, str(mid)),
+            )
+            updated += cur.rowcount or 0
+    return updated
+
+
+def update_browse_ai(account_id: int, mid: str, score: int = 0,
+                     reason: str = "", tags: list[str] | None = None) -> None:
+    conn = _get_conn()
+    conn.execute(
+        "UPDATE browse_posts SET ai_score = ?, ai_reason = ?, ai_tags = ?"
+        " WHERE account_id = ? AND mid = ?",
+        (int(score or 0), reason or "", ",".join(tags or [])[:200], account_id, str(mid)),
+    )
+    conn.commit()
+
+
+def get_browse_post(account_id: int, mid: str) -> dict | None:
+    row = _get_conn().execute(
+        "SELECT * FROM browse_posts WHERE account_id = ? AND mid = ?",
+        (account_id, str(mid)),
+    ).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    try:
+        item["post"] = json.loads(item.get("payload") or "{}")
+    except json.JSONDecodeError:
+        item["post"] = {}
+    item["ai_tags"] = [tag for tag in str(item.get("ai_tags") or "").split(",") if tag]
+    item.pop("payload", None)
+    return item
+
+
+def list_browse_posts(account_id: int, limit: int = 30,
+                      only_unseen: bool = False) -> list[dict]:
+    conn = _get_conn()
+    where = "WHERE account_id = ?"
+    params: list = [account_id]
+    if only_unseen:
+        where += " AND seen_at = ''"
+    rows = conn.execute(
+        f"SELECT * FROM browse_posts {where} ORDER BY first_seen DESC, rowid DESC LIMIT ?",
+        (*params, max(1, min(limit, 200))),
+    ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["post"] = json.loads(item.pop("payload") or "{}")
+        except json.JSONDecodeError:
+            item["post"] = {}
+        item["ai_tags"] = [tag for tag in str(item.get("ai_tags") or "").split(",") if tag]
+        items.append(item)
+    return items
+
+
+def get_browse_state(account_id: int, source: str) -> dict:
+    row = _get_conn().execute(
+        "SELECT * FROM browse_state WHERE account_id = ? AND source = ?",
+        (account_id, source),
+    ).fetchone()
+    if not row:
+        return {"cursor": "", "meta": "", "updated_at": ""}
+    item = dict(row)
+    try:
+        item["meta"] = json.loads(item.get("meta") or "{}")
+    except json.JSONDecodeError:
+        item["meta"] = {}
+    return item
+
+
+def set_browse_state(account_id: int, source: str, cursor: str, meta: dict | None = None) -> None:
+    conn = _get_conn()
+    conn.execute(
+        "INSERT INTO browse_state (account_id, source, cursor, meta, updated_at)"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(account_id, source) DO UPDATE SET"
+        " cursor = excluded.cursor, meta = excluded.meta, updated_at = excluded.updated_at",
+        (account_id, source, cursor or "", json.dumps(meta or {}, ensure_ascii=False), _now()),
+    )
+    conn.commit()
+
+
+def log_browse_action(account_id: int, mid: str, action: str,
+                      ok: bool = True, message: str = "") -> None:
+    conn = _get_conn()
+    conn.execute(
+        "INSERT INTO browse_actions (account_id, mid, action, ok, message, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (account_id, str(mid), action, 1 if ok else 0, message[:300], _now()),
+    )
+    conn.commit()
+
+
+def count_browse_actions(account_id: int, minutes: int = 60) -> int:
+    cutoff = (datetime.now() - timedelta(minutes=max(1, minutes))).strftime("%Y-%m-%d %H:%M:%S")
+    row = _get_conn().execute(
+        "SELECT COUNT(*) c FROM browse_actions WHERE account_id = ? AND created_at >= ?",
+        (account_id, cutoff),
+    ).fetchone()
+    return row["c"] if row else 0
+
+
+def add_browse_digest(account_id: int, source: str, title: str,
+                      summary: str, meta: dict | None = None) -> int:
+    conn = _get_conn()
+    cur = conn.execute(
+        "INSERT INTO browse_digests (account_id, source, title, summary, meta, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (account_id, source or "", title or "", summary or "",
+         json.dumps(meta or {}, ensure_ascii=False), _now()),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def list_browse_digests(account_id: int, limit: int = 10) -> list[dict]:
+    rows = _get_conn().execute(
+        "SELECT * FROM browse_digests WHERE account_id = ? ORDER BY id DESC LIMIT ?",
+        (account_id, max(1, min(limit, 50))),
+    ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["meta"] = json.loads(item.get("meta") or "{}")
+        except json.JSONDecodeError:
+            item["meta"] = {}
+        items.append(item)
+    return items
+
+
+def get_browse_annotations(account_id: int, mids: list[str]) -> dict[str, dict]:
+    """批量读取帖子的 AI 评分，避免信息流渲染时的 N+1 查询。"""
+    if not mids:
+        return {}
+    conn = _get_conn()
+    placeholders = ",".join("?" for _ in mids)
+    rows = conn.execute(
+        f"SELECT mid, ai_score, ai_reason, ai_tags, seen_at, first_seen"
+        f" FROM browse_posts WHERE account_id = ? AND mid IN ({placeholders})",
+        (account_id, *[str(mid) for mid in mids]),
+    ).fetchall()
+    result = {}
+    for row in rows:
+        item = dict(row)
+        item["ai_tags"] = [tag for tag in str(item.get("ai_tags") or "").split(",") if tag]
+        result[item["mid"]] = item
+    return result
+
+
+def get_browse_stats(account_id: int | None = None) -> dict:
+    conn = _get_conn()
+    where, params = ("WHERE account_id = ?", (account_id,)) if account_id else ("", ())
+    total = conn.execute(f"SELECT COUNT(*) c FROM browse_posts {where}", params).fetchone()["c"]
+    unseen = conn.execute(
+        f"SELECT COUNT(*) c FROM browse_posts {where + ' AND' if where else 'WHERE'} seen_at = ''",
+        params,
+    ).fetchone()["c"]
+    scored = conn.execute(
+        f"SELECT COUNT(*) c FROM browse_posts {where + ' AND' if where else 'WHERE'} ai_score > 0",
+        params,
+    ).fetchone()["c"]
+    actions = conn.execute(
+        f"SELECT COUNT(*) c FROM browse_actions {where}", params
+    ).fetchone()["c"]
+    digests = conn.execute(
+        f"SELECT COUNT(*) c FROM browse_digests {where}", params
+    ).fetchone()["c"]
+    return {
+        "posts": total,
+        "unseen": unseen,
+        "scored": scored,
+        "actions": actions,
+        "digests": digests,
+    }
+
+
+def update_browse_flags(account_id: int, mid: str, liked: bool | None = None,
+                        favorited: bool | None = None) -> None:
+    """互动后同步本地副本的点赞/收藏状态，避免历史列表显示过期状态。"""
+    row = _get_conn().execute(
+        "SELECT payload FROM browse_posts WHERE account_id = ? AND mid = ?",
+        (account_id, str(mid)),
+    ).fetchone()
+    if not row:
+        return
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    if liked is not None:
+        payload["liked"] = bool(liked)
+    if favorited is not None:
+        payload["favorited"] = bool(favorited)
+    conn = _get_conn()
+    conn.execute(
+        "UPDATE browse_posts SET payload = ? WHERE account_id = ? AND mid = ?",
+        (json.dumps(payload, ensure_ascii=False), account_id, str(mid)),
+    )
     conn.commit()
