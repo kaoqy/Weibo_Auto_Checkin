@@ -125,7 +125,8 @@ def post_completion(base_url: str, api_key: str, payload: dict):
 
 
 def summarize(text: str, topic_name: str, prompt: str, base_url: str,
-              api_key: str, model: str, question: str = "", stream: bool = False):
+              api_key: str, model: str, question: str = "", stream: bool = False,
+              user_template: str = ""):
     """Return a result dict, or a StreamingResponse with one event per SSE record."""
     if not base_url or not api_key:
         return {"ok": False, "summary": "", "error": "未配置 AI 总结功能。请在设置中填写 API Base URL 和 API Key。"}
@@ -135,7 +136,11 @@ def summarize(text: str, topic_name: str, prompt: str, base_url: str,
         user = question
     else:
         system = prompt.replace("{topic_name}", topic_name)
-        user = f"以下是「{topic_name}」超话的最新帖子内容：\n\n{text[:24000]}"
+        body = text[:24000]
+        if user_template:
+            user = user_template.replace("{topic_name}", topic_name).replace("{text}", body)
+        else:
+            user = f"以下是「{topic_name}」超话的最新帖子内容：\n\n{body}"
     payload = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                "max_tokens": 1600, "temperature": 0.4, "stream": stream}
     try:
