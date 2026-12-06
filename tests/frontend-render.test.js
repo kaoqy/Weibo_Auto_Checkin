@@ -123,7 +123,15 @@ function check(name, cond) {
   check('倒计时已渲染', /小时|分|秒|即将/.test(window.document.querySelector('#schedCountdown').textContent));
 
   console.log('— 导航 —');
-  check('6 个导航项（含 1.0.0 超话）', window.document.querySelectorAll('.nav-item').length === 6);
+  check('7 个导航项（含 AI 刷微博）', window.document.querySelectorAll('.nav-item').length === 7);
+  check('AI 刷微博导航存在', !!window.document.querySelector('.nav-item[data-view="browse"]'));
+  check('AI 刷微博视图存在', !!window.document.querySelector('#view-browse'));
+  check('刷博账号选择器存在', !!window.document.querySelector('#browseAccount'));
+  check('AI 精选按钮存在', !!window.document.querySelector('#browseAiCurate'));
+  check('浏览历史入口存在', !!window.document.querySelector('#browseHistoryBtn'));
+  check('早报存档入口存在', !!window.document.querySelector('#browseDigestsBtn'));
+  check('评论弹窗存在', !!window.document.querySelector('#browseCommentsModal'));
+  check('存档弹窗存在', !!window.document.querySelector('#browseArchiveModal'));
 
   console.log('— 账号管理 —');
   const navAccounts = window.document.querySelector('.nav-item[data-view="accounts"]');
@@ -178,8 +186,9 @@ function check(name, cond) {
   check('设置页有保存操作区', !!window.document.querySelector('.settings-save'));
 
   const pageHtml = window.document.documentElement.outerHTML;
-  check('样式缓存版本为 1.3.0', pageHtml.includes('/style.css?v=1.3.0'));
-  check('脚本缓存版本为 1.3.0', pageHtml.includes('/app.js?v=1.3.0'));
+  check('样式缓存版本为 1.4.0', pageHtml.includes('/style.css?v=1.4.0'));
+  check('刷博样式已加载', pageHtml.includes('/browse.css?v=1.4.0'));
+  check('脚本缓存版本为 1.4.0', pageHtml.includes('/app.js?v=1.4.0'));
 
   console.log('— 弹窗 —');
   window.document.querySelector('.nav-item[data-view="accounts"]').click();

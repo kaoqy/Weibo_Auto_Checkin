@@ -6,6 +6,17 @@
 > **维护者**：镜像由 GitHub Actions 在推送 `v*.*.*` tag 后自动构建并发布到 Docker Hub，无需手动构建。
 > 旧版 `deploy.sh` / `push.sh` / `release.sh` 已移除（v1.2.1 起）。
 
+## v1.4.0 更新
+
+- 新增 **AI 刷微博**：用已有账号 Cookie 读取关注 / 推荐 / 热搜 / 搜索 / 超话 / 用户主页六种信息流，AI 负责精选、打分和解读。
+- **多账号**：每个账号独立保存登录态、代理、分页游标与浏览历史，与签到任务互不影响。
+- **AI 精选**：输出整体概览、主题聚类、带理由的评分；模型编造的微博 ID 会被过滤，未配置 AI 时退回本地互动排序。
+- **AI 解读 / 评论草稿 / 早报**：单条微博结合评论流式解读；评论只生成草稿不自动发送；早报可推送 Telegram 并留档。
+- **轻量互动**：点赞、收藏可撤销，按账号限频并记录审计日志。
+- 修正超话 containerid 解析：十六进制 ID 不再被截断；新增浏览数据表，启动自动建表。
+
+> 升级只新增表，不改动原有账号、签到与扫码登录数据；继续挂载原 `data/` 目录即可。
+
 ## v1.3.0 更新
 
 - 全页面视觉与移动端体验升级，新增骨架屏、过渡动画和明确的加载/错误状态。
@@ -17,10 +28,11 @@
 
 ## ✨ 功能
 
-- 🖥️ **管理面板**：仪表盘 / 账号 / 日志 / 设置，白天黑夜主题
+- 🖥️ **管理面板**：仪表盘 / 账号管理 / 超话 / AI 刷微博 / 代理 / 签到日志 / 设置，白天黑夜主题
 - 🔐 **登录保护**：首次部署可视化初始化设置管理员；未登录拦截；改密 / 退出
 - 📱 **微博扫码添加账号**：弹二维码 → 微博 App 扫码确认 → 自动获取 Cookie
 - 🎯 **账号选超话**（v1.2.0）：一个账号下只勾选需要签的超话，未勾的不签
+- 🤖 **AI 刷微博**（v1.4.0）：多账号刷关注/推荐/热搜/搜索/超话/主页，AI 精选 · 解读 · 评论草稿 · 早报，点赞收藏可撤销
 - 🍪 **Cookie 生成器**：粘贴 Cookie 自动解析，一键导入账号
 - ⏰ **自动定时签到**：Cron 可配（支持 5 段 / 6 段青龙格式）
 - ✅ **已签自动跳过**：不重复签到
@@ -102,7 +114,7 @@ docker run -d --name weibo-checkin --restart unless-stopped \
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/api/health  # 期望 200
 ```
 
-> GitHub Actions 会在推送 tag 时自动构建 Docker Hub 镜像，版本号与 Git tag 一致（如 `v1.3.0`），`latest` 永远指向最新。
+> GitHub Actions 会在推送 tag 时自动构建 Docker Hub 镜像，版本号与 Git tag 一致（如 `v1.4.0`），`latest` 永远指向最新。
 
 ## 🛠️ 开发者：本地构建 / 发布
 
@@ -113,9 +125,11 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/api/health  # 期
 发布：推送 tag 触发 GitHub Actions 自动构建 Docker Hub 镜像（见 `.github/workflows/build-docker.yml`）。
 
 ```bash
-git tag v1.3.0
-git push origin v1.3.0   # 自动触发 Docker Hub 构建
+git tag v1.4.0
+git push origin v1.4.0   # 自动触发 Docker Hub 构建
 ```
+
+也可以直接推 `main`：只要 `app/main.py` 里的版本号还没有对应的 tag，[`release-tag.yml`](./.github/workflows/release-tag.yml) 会自动创建 tag 并 dispatch 镜像构建；tag 已存在时只跑测试类工作流，不会重复发布。
 
 本地 Docker 构建：
 
@@ -136,6 +150,18 @@ docker compose up -d --build
 4. **选超话**：账号列表点 🎯 进入超话选择器，拉取→勾选→保存；不勾的超话不会被自动签到（v1.2.0）
 5. 「设置」配 TG 通知、定时、防封
 6. 点「立即签到」或等定时任务自动执行
+7. **AI 刷微博**（v1.4.0）：「设置 → AI 总结」配好兼容 OpenAI 的接口后，进「AI 刷微博」选账号与信息源；AI 精选会标出值得看的条目，单条可「AI 解读」，也可以生成评论草稿或早报
+
+## 🤖 AI 刷微博怎么用
+
+1. 先在「设置 → AI 总结」填好兼容 OpenAI 的 `Base URL`、`API Key` 和模型名。
+2. 进「AI 刷微博」，选择账号与信息源（关注 / 推荐 / 热搜 / 搜索 / 超话 / 主页）。
+3. 点「✨ AI 精选」：模型会从当前一页里挑出最多 8 条，给出评分、主题聚类和理由；没配 AI 时退回本地热度排序，不会冒充 AI 结果。
+4. 点单条卡片的「AI 解读」：结合评论样本流式输出结论、关键信息、背景、情绪与建议。
+5. 点「📰 AI 早报」：生成今日简报，可复制或推送 Telegram；早报会留档在 `browse_digests`。
+6. 点赞 / 收藏都是可撤销的轻量互动，服务端按账号限频 60 次/小时；AI 评论只生成草稿，不会自动发送。
+
+> 刷博只读取账号已有 Cookie，不写回、不续签；Cookie 失效时返回可读提示，不影响面板登录，也不影响签到流程。
 
 ## 🔒 安全
 
@@ -148,7 +174,7 @@ docker compose up -d --build
 ```bash
 # 后端测试（需 .venv 已装好依赖）
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest tests/ -v          # 后端与 API 测试
+.venv/bin/python -m pytest tests/ -v          # 后端与 API 测试（含 tests/test_browse.py）
 
 # 前端渲染测试（自动装 jsdom）
 node tests/frontend-render.test.js
@@ -168,10 +194,12 @@ weibo-checkin-manager/
 ├── app/              # 后端 + 前端
 │   ├── main.py       # FastAPI 入口 + 认证中间件
 │   ├── weibo_client.py
+│   ├── browse_client.py  # v1.4.0 刷博取数（时间线/热搜/搜索/超话/详情/点赞收藏）
+│   ├── browse_ai.py      # v1.4.0 刷博提示词与结构化解析
 │   ├── proxy_geo.py  # SOCKS5 代理归属地识别
 │   ├── scheduler.py  # 定时 + 防封 + 分组并行调度
 │   ├── notifier.py   # TG 推送
-│   ├── api/          # accounts / proxies / tasks / auth
+│   ├── api/          # accounts / proxies / tasks / auth / topics / browse
 │   └── static/       # 前端页面（含代理管理页）
 └── tests/
 ```

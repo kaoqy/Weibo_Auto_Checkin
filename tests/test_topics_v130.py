@@ -83,21 +83,21 @@ def test_all_topics_upsert_and_query(tmp_path, monkeypatch):
     db.init_db()
 
     # 插入
-    db.upsert_all_topic(topic_id="100808aaa", name="周深", description="歌手")
+    db.upsert_all_topic(topic_id="100808aaa", name="示例超话", description="示例")
     db.upsert_all_topic(topic_id="100808bbb", name="陈奕迅", description="歌神")
 
     result = db.get_all_topics()
     assert result["total"] == 2
 
     # 重复插入应去重
-    db.upsert_all_topic(topic_id="100808aaa", name="周深超话", description="歌手周深")
+    db.upsert_all_topic(topic_id="100808aaa", name="示例超话改名", description="示例描述")
     result = db.get_all_topics()
     assert result["total"] == 2
 
     # 获取单条
     t = db.get_all_topic("100808aaa")
     assert t is not None
-    assert t["name"] == "周深超话"
+    assert t["name"] == "示例超话改名"
 
     # 清空
     n = db.clear_all_topics()

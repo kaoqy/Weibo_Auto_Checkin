@@ -163,3 +163,13 @@ def test_checkin_options_from_settings():
     assert opts.checkin_delay_max == 5
     assert len(opts.proxies) == 1
     assert opts.proxy_force is False
+
+
+def test_normalize_topic_id_keeps_hex_suffix():
+    """v1.4.0 回归：100808 后的十六进制 ID 不能被 truncate 成 100808。"""
+    from app.weibo_client import _normalize_topic_id
+
+    full = "100808deadbeef1234567890abcdef1234"
+    assert _normalize_topic_id(f"sinaweibo://page/?containerid={full}") == full
+    assert _normalize_topic_id("100808cafe1234567890abcdef12345678") == "100808cafe1234567890abcdef12345678"
+    assert _normalize_topic_id("") == ""
