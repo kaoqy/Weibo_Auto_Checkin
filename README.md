@@ -129,8 +129,6 @@ git tag v1.4.0
 git push origin v1.4.0   # 自动触发 Docker Hub 构建
 ```
 
-也可以直接推 `main`：只要 `app/main.py` 里的版本号还没有对应的 tag，[`release-tag.yml`](./.github/workflows/release-tag.yml) 会自动创建 tag 并 dispatch 镜像构建；tag 已存在时只跑测试类工作流，不会重复发布。
-
 本地 Docker 构建：
 
 ```bash
