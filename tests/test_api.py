@@ -2,6 +2,7 @@
 使用临时数据库，不触碰真实网络（验证 Cookie 接口会用 mock 替换 requests）。
 """
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,8 @@ def client(tmp_path, monkeypatch):
     # 创建默认管理员并启用登录
     from app import auth as auth_mod
     db.create_user("admin", auth_mod.hash_password(GOOD_PW))
-    db.set_settings({"auth_enabled": "1"})
+    # 防封等待在 UTC 凌晨会 sleep 120-300s，测试里必须关闭
+    db.set_settings({"auth_enabled": "1", "anti_ban_enabled": "0"})
     # v7.2 起登录有失败限流，清掉上一个测试留下的锁定状态
     auth_mod._login_fails.clear()
     auth_mod._login_locks.clear()
@@ -160,9 +162,11 @@ def fast_checkin(monkeypatch):
                        dict(cookie), [], proxy_url or "direct")
 
     monkeypatch.setattr(sched, "run_account_checkin", fake_checkin)
+    monkeypatch.setattr(sched.AntiBanPolicy, "should_wait", lambda self: False)
+    monkeypatch.setattr(sched.AntiBanPolicy, "wait_between_accounts", lambda self, index, total: 0.0)
     yield
     # 等待后台线程收尾，避免运行锁泄漏到下一个用例
-    for _ in range(200):
+    for _ in range(400):
         if not sched.is_checkin_running():
             break
         time.sleep(0.05)
@@ -322,7 +326,7 @@ def test_checkin_run_accounts_api(client, fast_checkin):
     assert data["count"] == 1
     import time
     from app import scheduler as sched
-    for _ in range(200):
+    for _ in range(400):
         if not sched.is_checkin_running():
             break
         time.sleep(0.05)
