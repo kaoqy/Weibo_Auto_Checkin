@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>微博超话签到管理面板</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/style.css?v=1.3.0&rev=5" />
-  <link rel="stylesheet" href="/enhancements.css?v=1.3.0&rev=5" />
+  <link rel="stylesheet" href="/style.css?v=1.4.0&rev=1" />
+  <link rel="stylesheet" href="/enhancements.css?v=1.4.0&rev=1" />
+  <link rel="stylesheet" href="/browse.css?v=1.4.0&rev=1" />
   <script>!function(){try{const t=localStorage.getItem('wcm-theme')||'system';document.documentElement.dataset.theme=t}catch(e){}}()</script>
 </head>
 <body>
@@ -32,6 +33,9 @@
         </button>
         <button class="nav-item" data-view="topics">
           <span class="nav-ico">💬</span>超话
+        </button>
+        <button class="nav-item" data-view="browse">
+          <span class="nav-ico">🤖</span>AI 刷微博
         </button>
         <button class="nav-item" data-view="proxies">
           <span class="nav-ico">🌐</span>代理
@@ -186,6 +190,86 @@
               <div class="ai-panel-actions"><button class="btn btn-ghost btn-sm" id="btn-copy-summary" disabled>复制摘要</button><button class="btn btn-ghost btn-sm" id="btn-retry-summary" disabled>重试</button></div>
             </div>
           </div>
+        </div>
+      </section>
+
+
+      <!-- AI 刷微博（v1.4.0） -->
+      <section class="view" id="view-browse" hidden>
+        <div class="browse-layout">
+          <aside class="browse-side">
+            <div class="browse-side-block">
+              <label class="browse-label" for="browseAccount">刷博账号</label>
+              <select id="browseAccount" class="input-modern"></select>
+              <div class="browse-account-status" id="browseAccountStatus">正在读取账号…</div>
+            </div>
+
+            <div class="browse-side-block">
+              <span class="browse-label">信息源</span>
+              <div class="browse-sources" id="browseSources">
+                <button class="browse-source active" data-source="home">🏠 关注</button>
+                <button class="browse-source" data-source="recommend">🔥 推荐</button>
+                <button class="browse-source" data-source="hot">📈 热搜</button>
+                <button class="browse-source" data-source="search">🔍 搜索</button>
+                <button class="browse-source" data-source="topic">💬 超话</button>
+                <button class="browse-source" data-source="user">👤 主页</button>
+              </div>
+              <div class="browse-source-extra" id="browseSourceExtra"></div>
+            </div>
+
+            <div class="browse-side-block browse-side-tools">
+              <label class="browse-check"><input type="checkbox" id="browseOnlyNew" /> 只看新内容</label>
+              <button class="btn btn-ghost btn-sm" id="browseRefresh">↻ 刷新</button>
+            </div>
+
+            <div class="browse-side-block browse-stats" id="browseStats"></div>
+
+            <div class="browse-side-block browse-records">
+              <button class="btn btn-ghost btn-sm" id="browseHistoryBtn">🕘 浏览历史</button>
+              <button class="btn btn-ghost btn-sm" id="browseDigestsBtn">📚 早报存档</button>
+            </div>
+          </aside>
+
+          <main class="browse-feed-wrap">
+            <div class="browse-feed-head">
+              <div>
+                <h2 id="browseFeedTitle">关注</h2>
+                <p class="hint" id="browseFeedMeta">选择账号后开始刷微博</p>
+              </div>
+              <div class="browse-feed-actions">
+                <button class="btn btn-primary btn-sm" id="browseAiCurate">✨ AI 精选</button>
+                <button class="btn btn-ghost btn-sm" id="browseAiDigest">📰 AI 早报</button>
+              </div>
+            </div>
+            <div class="browse-hot-feed" id="browseHotPanel" hidden>
+              <div class="browse-hot-head"><span class="browse-label">微博热搜</span><span class="hint">点击任意词条，直接看相关微博</span><button class="btn btn-ghost btn-sm" id="browseHotRefresh">↻ 刷新</button></div>
+              <div id="browseHotList" class="browse-hot-list"></div>
+            </div>
+            <div class="browse-feed" id="browseFeed">
+              <div class="ai-placeholder"><span class="ai-placeholder-icon">🤖</span><p>选择账号与信息源，开始你的 AI 刷博</p></div>
+            </div>
+            <div class="browse-more"><button class="btn btn-ghost btn-sm" id="browseLoadMore" hidden>加载更多</button></div>
+          </main>
+
+          <aside class="browse-ai">
+            <div class="browse-ai-head">
+              <h2>AI 精选</h2>
+              <span class="hint" id="browseAiModel"></span>
+            </div>
+            <div class="browse-ai-focus">
+              <input id="browseAiFocus" placeholder="可选：今天想关注什么？" maxlength="120" />
+            </div>
+            <div class="browse-ai-body" id="browseAiBody">
+              <div class="ai-placeholder">
+                <span class="ai-placeholder-icon">✨</span>
+                <p>点「AI 精选」让模型从当前信息流里挑出值得看的几条，并解释原因</p>
+              </div>
+            </div>
+            <div class="browse-ai-actions">
+              <button class="btn btn-ghost btn-sm" id="browseCopyAi" disabled>复制</button>
+              <button class="btn btn-ghost btn-sm" id="browsePushTg" disabled>推送 TG</button>
+            </div>
+          </aside>
         </div>
       </section>
 
@@ -662,7 +746,68 @@
     </div>
   </div>
 
+
+  <!-- 弹窗：微博评论 -->
+  <div class="modal-mask" id="browseCommentsModal" hidden role="dialog" aria-modal="true" aria-labelledby="browseCommentsTitle">
+    <div class="modal modal-browse-comments">
+      <div class="modal-head">
+        <div class="browse-reader-head"><span class="run-eyebrow">微博评论</span><h2 id="browseCommentsTitle">评论</h2></div>
+        <button class="modal-close" id="browseCommentsClose" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="browse-comments-post" id="browseCommentsPost"></div>
+        <div class="browse-comments-meta" id="browseCommentsMeta"></div>
+        <div class="browse-comments-list" id="browseCommentsList"></div>
+      </div>
+      <div class="modal-foot browse-reader-foot">
+        <span class="hint" id="browseCommentsHint">评论来自微博，按当前热度/最新混合返回</span>
+        <button class="btn btn-ghost btn-sm" id="browseCommentsAi">AI 解读</button>
+        <a class="btn btn-ghost btn-sm" id="browseCommentsOpen" target="_blank" rel="noopener">在微博打开 ↗</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：浏览历史 / 早报存档 -->
+  <div class="modal-mask" id="browseArchiveModal" hidden role="dialog" aria-modal="true" aria-labelledby="browseArchiveTitle">
+    <div class="modal modal-browse-archive">
+      <div class="modal-head">
+        <div class="browse-reader-head"><span class="run-eyebrow" id="browseArchiveEyebrow">记录</span><h2 id="browseArchiveTitle">浏览历史</h2></div>
+        <button class="modal-close" id="browseArchiveClose" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="browse-archive-list" id="browseArchiveList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：AI 解读 / 早报 -->
+  <div class="modal-mask" id="browseReaderModal" hidden role="dialog" aria-modal="true" aria-labelledby="browseReaderTitle">
+    <div class="modal modal-browse-reader">
+      <div class="modal-head">
+        <div class="browse-reader-head">
+          <span class="run-eyebrow" id="browseReaderEyebrow">AI 解读</span>
+          <h2 id="browseReaderTitle">正在生成</h2>
+        </div>
+        <div class="run-head-actions">
+          <span class="run-state-badge running" id="browseReaderBadge">生成中</span>
+          <button class="modal-close" id="browseReaderClose" aria-label="关闭">×</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="browse-reader-sub" id="browseReaderSub"></div>
+        <div class="browse-reader-body ai-summary-text" id="browseReaderBody"></div>
+      </div>
+      <div class="modal-foot browse-reader-foot">
+        <button class="btn btn-ghost btn-sm" id="browseDraftComment" hidden>💬 AI 评论草稿</button>
+        <span class="hint" id="browseReaderHint">内容由 AI 生成，请自行核对</span>
+        <button class="btn btn-ghost btn-sm" id="browseReaderCopy">复制</button>
+        <button class="btn btn-ghost btn-sm" id="browseReaderPush">推送 TG</button>
+        <button class="btn btn-primary btn-sm" id="browseReaderDone">完成</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
-  <script src="/app.js?v=1.3.0&rev=6"></script>
+  <script src="/app.js?v=1.4.0&rev=1"></script>
 </body>
 </html>
