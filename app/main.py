@@ -1,4 +1,5 @@
-"""微博超话签到管理面板 - FastAPI 入口。
+"""
+微博超话签到管理面板 - FastAPI 入口。
 启动时初始化数据库、调度器，托管前端静态文件。
 """
 from __future__ import annotations

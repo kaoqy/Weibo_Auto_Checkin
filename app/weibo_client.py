@@ -596,7 +596,7 @@ def _normalize_topic_id(raw_id: str) -> str:
     不归一会导致同一超话在去重表里出现多条记录（名字、头像各缺一半）。"""
     if not raw_id:
         return ""
-    match = re.search(r"100808\d+", raw_id)
+    match = re.search(r"100808[0-9A-Za-z]+", raw_id)
     return match.group() if match else raw_id.strip()
 
 
