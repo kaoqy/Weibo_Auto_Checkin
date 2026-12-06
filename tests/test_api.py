@@ -148,6 +148,26 @@ def test_verify_endpoint_invalid_cookie(client):
         assert "无效" in r.json()["message"]
 
 
+@pytest.fixture()
+def fast_checkin(monkeypatch):
+    """把单账号签到替换成瞬时假实现，避免测试依赖微博网络与调度时序。"""
+    from app import scheduler as sched
+    from app.weibo_client import _bundle
+
+    def fake_checkin(cookie, opts, proxy_url=None, proxy_index=0, account_id=None):
+        return _bundle("success", "ok", 1, 1, 0,
+                       [{"name": "超话", "success": True, "message": "已签到"}],
+                       dict(cookie), [], proxy_url or "direct")
+
+    monkeypatch.setattr(sched, "run_account_checkin", fake_checkin)
+    yield
+    # 等待后台线程收尾，避免运行锁泄漏到下一个用例
+    for _ in range(200):
+        if not sched.is_checkin_running():
+            break
+        time.sleep(0.05)
+
+
 def test_checkin_flow_with_mock(client):
     """用 mock 微博接口测试完整签到流程（成功路径）。"""
     acc_id = client.post("/api/accounts", json={
@@ -290,7 +310,7 @@ def test_run_checkin_disabled_excluded(tmp_path, monkeypatch):
     db._local.conn = None
 
 
-def test_checkin_run_accounts_api(client):
+def test_checkin_run_accounts_api(client, fast_checkin):
     """POST /api/checkin/run-accounts 应启动后台线程并返回 ok。"""
     db = client.app.state  # noqa
     import app.database as db_mod
@@ -302,7 +322,7 @@ def test_checkin_run_accounts_api(client):
     assert data["count"] == 1
     import time
     from app import scheduler as sched
-    for _ in range(50):
+    for _ in range(200):
         if not sched.is_checkin_running():
             break
         time.sleep(0.05)
@@ -313,7 +333,7 @@ def test_checkin_run_accounts_api(client):
     assert r2.status_code == 400
 
 
-def test_checkin_prepare_exposes_total_and_rejects_duplicate(client, monkeypatch):
+def test_checkin_prepare_exposes_total_and_rejects_duplicate(client, fast_checkin):
     from app import scheduler as sched
     db.add_account({"name": "准备账号", "cookie_raw": "SUB=prepare"})
     total = sched.prepare_checkin("manual")
