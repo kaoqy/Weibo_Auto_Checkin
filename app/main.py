@@ -1,5 +1,4 @@
-"""
-微博超话签到管理面板 - FastAPI 入口。
+"""微博超话签到管理面板 - FastAPI 入口。
 启动时初始化数据库、调度器，托管前端静态文件。
 """
 from __future__ import annotations
@@ -16,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from . import auth, database, scheduler
 from .api import accounts as accounts_api
 from .api import auth as auth_api
+from .api import browse as browse_api
 from .api import proxies as proxies_api
 from .api import tasks as tasks_api
 from .api import topics as topics_api
@@ -49,8 +49,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="微博超话签到管理面板",
-    description="微博超话批量签到 · 自动调度 · TG 通知 · 防封策略",
-    version="1.3.0",
+    description="微博超话批量签到 · 自动调度 · TG 通知 · 防封策略 · AI 刷微博",
+    version="1.4.0",
     lifespan=lifespan,
 )
 
@@ -67,6 +67,7 @@ app.include_router(tasks_api.router)
 app.include_router(auth_api.router)
 app.include_router(proxies_api.router)
 app.include_router(topics_api.router)
+app.include_router(browse_api.router)
 
 
 @app.get("/api/health")
