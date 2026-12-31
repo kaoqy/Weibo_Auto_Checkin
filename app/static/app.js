@@ -293,7 +293,7 @@ function cookieHealth(a) {
   const labels = {healthy:'健康', expiring:'临期保活', expired:'已过期', network:'网络异常', error:'保活异常', unknown:'待校验'};
   const status = a.cookie_status || 'unknown';
   const expiry = a.cookie_expires_at ? '<small>至 '+esc(a.cookie_expires_at.slice(0,16))+'</small>' : '<small>'+esc(a.cookie_checked_at ? '校验 '+a.cookie_checked_at.slice(5,16) : '尚未校验')+'</small>';
-  return '<span class="cookie-health '+esc(status)+'" title="'+esc(a.cookie_error || a.cookie_refreshed_at || '')+'"><i></i>'+labels[status]+'</span>'+expiry;
+  return '<span class="cookie-health '+esc(status)+'" title="'+esc(a.cookie_error || a.cookie_refreshed_at || '')+'"><i></i>'+(labels[status]||'待校验')+'</span>'+expiry;
 }
 function renderCookieOverview(accounts) {
   const healthy = accounts.filter(a=>a.cookie_status==='healthy').length;

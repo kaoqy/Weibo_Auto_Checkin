@@ -625,3 +625,12 @@ button.browse-center-item:hover { border-color: var(--accent); }
   .browse-post, .browse-pick, .browse-archive-item, .browse-pics img { animation: none; transition: none; }
   .browse-pick:hover, .browse-archive-item:hover, .browse-pics img:hover { transform: none; }
 }
+
+/* ===== v1.4.2 刷微博精修 ===== */
+.browse-layout{gap:16px}
+.browse-source{min-height:40px;border-radius:11px;font-size:12.5px;transition:all .18s cubic-bezier(.2,.7,.2,1)}
+.browse-source:hover{transform:translateY(-1px)}
+.browse-source.active{background:linear-gradient(140deg,#f54868,#d81e4f);color:#fff;box-shadow:0 7px 16px -7px rgba(var(--accent-rgb),.65)}
+.browse-label{letter-spacing:1px}
+.browse-post,.browse-card{border-radius:14px}
+.browse-feed-wrap .card-head,.browse-ai .card-head{padding:15px 17px}

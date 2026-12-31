@@ -659,17 +659,10 @@ def push_topic_summary(data: TopicSummaryPushIn, user=Depends(auth.require_admin
         "temperature": 0.7,
     }
 
+    # 与实际调用/测试连接共用 ai_service 的 URL 规范化与错误文案，避免路径不一致
+    from ..ai_service import chat_completions_url, format_http_error, post_completion
     try:
-        resp = requests.post(
-            f"{base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=120,
-        )
-        resp.raise_for_status()
+        resp = post_completion(base_url, api_key, payload)
         result = resp.json()
         summary = _extract_ai_content(result)
         if not summary:
@@ -682,6 +675,10 @@ def push_topic_summary(data: TopicSummaryPushIn, user=Depends(auth.require_admin
         send_telegram(tg_text, title="超话摘要")
 
         return {"ok": True, "summary": summary}
+    except requests.HTTPError as exc:
+        error = format_http_error(exc.response, api_key, chat_completions_url(base_url))
+        log.error("推送超话摘要失败: %s", error)
+        return {"ok": False, "error": error}
     except Exception as exc:
         log.error("推送超话摘要失败: %s", exc)
         return {"ok": False, "error": f"推送失败：{exc}"}

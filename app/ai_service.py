@@ -3,12 +3,147 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterator
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from fastapi.responses import StreamingResponse
 
 log = logging.getLogger("weibo.ai")
+
+# 用户填的 Base URL 形态五花八门，统一在这里规范化，实际调用、测试连接
+# （走 ai_summary -> summarize）与模型列表共用同一套规则，避免一处对一处错：
+#   https://host                          -> https://host/v1
+#   https://host/v1[/]                    -> https://host/v1
+#   https://host/api/v1[/]                -> https://host/api/v1（路径前缀原样保留）
+#   https://host/v1/chat/completions[/]   -> https://host/v1（完整 endpoint 剥离后缀）
+#   https://host/chat/completions         -> https://host（显式根路径 endpoint 原样尊重）
+#   https://host/v1/models                -> https://host/v1
+#   https://host/v1/v1                    -> https://host/v1（折叠重复版本段）
+#   host/v1、localhost:11434/v1           -> 补 scheme（本机/内网 http，其余 https）
+# 规则：裸域名（无路径）默认补 /v1；只要填了路径就视为已带版本/前缀，不再增删，
+# 这样既有能用的配置（如 /api、/v1beta/openai）行为不变。
+_ENDPOINT_SUFFIXES = ("/chat/completions", "/models")
+
+
+def _is_local_host(hostname: str) -> bool:
+    host = (hostname or "").strip("[]").lower()
+    return (
+        host in ("localhost", "::1")
+        or host.startswith(("127.", "192.168.", "10."))
+        or re.match(r"172\.(1[6-9]|2\d|3[01])\.", host) is not None
+    )
+
+
+def normalize_base_url(base_url: str) -> str:
+    """把各种填法的 AI Base URL 规范化为版本根（不带尾斜杠、不带 endpoint 后缀）。"""
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        authority = raw.split("/", 1)[0].split("@")[-1]
+        hostname = authority[1:].split("]", 1)[0] if authority.startswith("[") \
+            else authority.split(":", 1)[0]
+        raw = ("http://" if _is_local_host(hostname) else "https://") + raw
+    parts = urlsplit(raw)
+    path = re.sub(r"/{2,}", "/", parts.path or "").rstrip("/")
+    had_endpoint = False
+    while True:
+        lowered = path.lower()
+        suffix = next((s for s in _ENDPOINT_SUFFIXES if lowered.endswith(s)), "")
+        if not suffix:
+            break
+        had_endpoint = True
+        path = path[: -len(suffix)].rstrip("/")
+    # 折叠误填的重复版本段：/v1/v1 -> /v1
+    while True:
+        match = re.search(r"/(v\d+(?:beta|alpha)?)/\1$", path, re.IGNORECASE)
+        if not match:
+            break
+        path = path[: match.start()] + "/" + match.group(1)
+    if not path and not had_endpoint:
+        path = "/v1"
+    # query/fragment 多为误粘贴，拼路径前必须去掉，否则会拼出 /v1?x=1/chat/...
+    return urlunsplit((parts.scheme.lower(), parts.netloc, path, "", ""))
+
+
+def chat_completions_url(base_url: str) -> str:
+    base = normalize_base_url(base_url)
+    return f"{base}/chat/completions" if base else ""
+
+
+def models_url(base_url: str) -> str:
+    base = normalize_base_url(base_url)
+    return f"{base}/models" if base else ""
+
+
+def _redact(text: str, api_key: str = "") -> str:
+    """错误信息回显前脱敏：不回显 API Key / Bearer token。"""
+    if api_key:
+        text = text.replace(api_key, "***")
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]+", "Bearer ***", text)
+    return re.sub(r"\bsk-[A-Za-z0-9_\-]{8,}", "sk-***", text)
+
+
+def _display_url(url: str) -> str:
+    """展示用 URL：去掉 userinfo/query，避免把凭据带进错误提示。"""
+    parts = urlsplit(url or "")
+    if not parts.netloc:
+        return _redact(url or "")
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def upstream_error_detail(response, api_key: str = "", limit: int = 300) -> str:
+    """提取上游错误 body 的关键信息（error.message/code 或纯文本），脱敏并截断。"""
+    detail = ""
+    payload = None
+    json_fn = getattr(response, "json", None)
+    if callable(json_fn):
+        try:
+            payload = json_fn()
+        except Exception:
+            payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            detail = str(error.get("message") or error.get("detail") or "")
+            code = error.get("code") or error.get("type")
+            if code and str(code) not in detail:
+                detail = f"{detail}（{code}）" if detail else str(code)
+        elif error:
+            detail = str(error)
+        if not detail:
+            detail = str(payload.get("message") or payload.get("detail") or "")
+    if not detail:
+        try:
+            detail = str(getattr(response, "text", "") or "")
+        except Exception:
+            detail = ""
+        if detail.lstrip().startswith("<"):  # 网关 HTML 错误页只留可读文字
+            detail = re.sub(r"<[^>]+>", " ", detail)
+    detail = _redact(re.sub(r"\s+", " ", detail).strip(), api_key)
+    if len(detail) > limit:
+        detail = detail[: limit - 1].rstrip() + "…"
+    return detail
+
+
+def format_http_error(response, api_key: str = "", url: str = "") -> str:
+    """统一的 AI HTTP 错误文案：状态码 + 上游真实报错 + 实际请求 URL（脱敏）。"""
+    status = getattr(response, "status_code", None) or "未知"
+    detail = upstream_error_detail(response, api_key) if response is not None else ""
+    message = f"AI 服务返回 HTTP {status}"
+    if detail:
+        message += f"：{detail}"
+    if url:
+        message += f"（请求 {_redact(_display_url(url), api_key)}）"
+    if not detail:
+        message += "，请检查接口和模型配置"
+    return message
 
 
 def extract_content(payload: dict) -> str:
@@ -115,7 +250,7 @@ def stream_events(response) -> Iterator[dict]:
 
 def post_completion(base_url: str, api_key: str, payload: dict):
     response = requests.post(
-        f"{base_url}/chat/completions",
+        chat_completions_url(base_url),
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                  "Accept": "text/event-stream" if payload.get("stream") else "application/json"},
         json=payload, timeout=(15, 120), stream=bool(payload.get("stream")),
@@ -166,9 +301,9 @@ def summarize(text: str, topic_name: str, prompt: str, base_url: str,
     except requests.Timeout:
         return {"ok": False, "summary": "", "error": "AI 请求超时，请稍后重试"}
     except requests.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else "未知"
-        return {"ok": False, "summary": "", "error": f"AI 服务返回 HTTP {status}，请检查接口和模型配置"}
+        return {"ok": False, "summary": "",
+                "error": format_http_error(exc.response, api_key, chat_completions_url(base_url))}
     except requests.RequestException as exc:
-        return {"ok": False, "summary": "", "error": f"AI 网络请求失败：{exc}"}
+        return {"ok": False, "summary": "", "error": f"AI 网络请求失败：{_redact(str(exc), api_key)}"}
     except (ValueError, TypeError) as exc:
         return {"ok": False, "summary": "", "error": f"AI 响应格式异常：{exc}"}

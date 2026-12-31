@@ -404,25 +404,10 @@ select.input-modern{cursor:pointer}
   .form .row2{grid-template-columns:1fr}
 }
 
-/* 手机：左侧栏改为底部导航条 */
+/* 手机：侧栏为抽屉（见 enhancements.css ≤760px），此处只调内容区 */
 @media(max-width:640px){
   .app{flex-direction:column}
-  .sidebar{
-    position:fixed;left:0;right:0;bottom:0;top:auto;width:100%;
-    height:auto;min-height:0;
-    flex-direction:row;align-items:center;
-    padding:6px 4px calc(6px + env(safe-area-inset-bottom));
-    border-right:none;border-top:1px solid var(--line);
-    background:var(--surface);z-index:120;
-    box-shadow:0 -4px 16px rgba(0,0,0,.08);
-  }
-  .brand{display:none}
-  nav{flex-direction:row;justify-content:space-around;width:100%;gap:0}
-  .nav-item{flex:1;flex-direction:column;gap:3px;padding:6px 2px;border-radius:9px;font-size:10px}
-  .nav-ico{font-size:19px}
-  .nav-item.active{background:var(--accent-soft)}
-  .side-foot{display:none}
-  .main{padding:12px 12px 84px}
+  .main{padding:12px 12px 32px}
   .topbar{flex-wrap:wrap;gap:8px;margin-bottom:14px}
   .topbar h1{font-size:18px}
   .topbar-actions{flex-wrap:wrap;gap:7px}
