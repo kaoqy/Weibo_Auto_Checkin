@@ -2148,6 +2148,9 @@ var browseState = {
   aiText: '',
   aiBusy: false,
   reader: {text: '', mode: '', mid: ''},
+  feedSeq: 0, hotSeq: 0, topicsSeq: 0, commentsSeq: 0, archiveSeq: 0,
+  statsSeq: 0, readerSeq: 0, curateSeq: 0, feedAbort: null, readerAbort: null,
+  pendingActions: {}, pushBusy: false,
 };
 
 function browseEscape(value) {
@@ -2177,12 +2180,42 @@ async function browseRequest(path, options) {
   return data == null ? {} : data;
 }
 
-function browsePostJson(path, body) {
+function browsePostJson(path, body, signal) {
   return browseRequest(path, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body || {}),
+    signal: signal || undefined,
   });
+}
+
+function browseSafeHref(url) {
+  var value = String(url || '');
+  return /^https:\/\//i.test(value) ? value : '#';
+}
+
+function browseNum(value) {
+  var n = Number(value || 0);
+  if (!isFinite(n) || n < 0) n = 0;
+  if (n >= 100000000) return (n / 100000000).toFixed(1).replace(/\.0$/, '') + '亿';
+  if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + '万';
+  return String(Math.round(n));
+}
+
+function browseCloseModal(id) {
+  var modal = document.getElementById(id);
+  if (modal) modal.hidden = true;
+  var anyOpen = ['browseCommentsModal','browseArchiveModal','browseReaderModal','browseCenterModal']
+    .some(function (mid) { var el = document.getElementById(mid); return el && !el.hidden; });
+  if (!anyOpen) document.body.classList.remove('modal-open');
+}
+
+function browseScrollBehavior() {
+  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+}
+
+function browseIsAbort(error) {
+  return error && (error.name === 'AbortError' || /aborted/i.test(error.message || ''));
 }
 
 function browseAccount() {
@@ -2218,8 +2251,10 @@ function browseRememberAccount(id) {
 }
 
 async function loadBrowse() {
+  const seq = ++browseState.feedSeq;
   try {
     const accounts = await api.get('/api/accounts');
+    if (seq !== browseState.feedSeq) return;
     browseState.accounts = Array.isArray(accounts) ? accounts : [];
     if (!browseState.accounts.length) {
       renderBrowseAccounts();
@@ -2252,16 +2287,25 @@ function resetBrowseAiPanel(message) {
 }
 
 function browseSetSource(source) {
-  if (browseState.source !== source) resetBrowseAiPanel();
+  if (browseState.source !== source) { resetBrowseAiPanel(); browseState.curateSeq++; }
   browseState.source = source;
   browseState.cursor = '';
   browseState.posts = [];
   browseState.hasMore = false;
-  $$('.browse-source').forEach(function (btn) { btn.classList.toggle('active', btn.dataset.source === source); });
+  $$('.browse-source').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.source === source);
+    btn.setAttribute('aria-pressed', btn.dataset.source === source ? 'true' : 'false');
+  });
   $('#browseFeedTitle').textContent = BROWSE_SOURCE_LABEL[source] || source;
   const hotMode = source === 'hot';
   $('#browseHotPanel').hidden = !hotMode;
   $('#browseFeed').hidden = hotMode;
+  $('#browseFeed').scrollTop = 0;
+  const onlyNew = $('#browseOnlyNew');
+  if (onlyNew) {
+    onlyNew.disabled = source !== 'home';
+    onlyNew.closest('.browse-check').title = source === 'home' ? '' : '只看新内容仅适用于关注信息源';
+  }
   $('#browseLoadMore').hidden = true;
   renderBrowseSourceExtra();
   if (hotMode) {
@@ -2292,11 +2336,16 @@ function renderBrowseSourceExtra() {
   const box = $('#browseSourceExtra');
   if (!box) return;
   if (browseState.source === 'search') {
-    box.innerHTML = '<input id="browseSearchInput" placeholder="输入关键词，回车搜索" value="' + browseEscape(browseState.q) + '" />' +
-      '<button class="btn btn-primary btn-sm" id="browseSearchGo">搜索</button>';
+    box.innerHTML = '<input id="browseSearchInput" placeholder="输入关键词，回车搜索" maxlength="100" autocomplete="off" value="' + browseEscape(browseState.q) + '" />' +
+      '<button type="button" class="btn btn-primary btn-sm" id="browseSearchGo">搜索</button>';
     const input = $('#browseSearchInput');
-    input.onkeydown = function (event) { if (event.key === 'Enter') { browseState.q = input.value.trim(); browseFetchFeed(true); } };
-    $('#browseSearchGo').onclick = function () { browseState.q = input.value.trim(); browseFetchFeed(true); };
+    const goSearch = function () {
+      browseState.q = input.value.trim().slice(0, 100);
+      if (!browseState.q) { toast('请输入搜索关键词', 'warn'); input.focus(); return; }
+      browseFetchFeed(true);
+    };
+    input.onkeydown = function (event) { if (event.key === 'Enter' && !event.isComposing) goSearch(); };
+    $('#browseSearchGo').onclick = goSearch;
   } else if (browseState.source === 'topic') {
     box.innerHTML = '<select id="browseTopicSelect"><option value="">加载关注超话…</option></select>' +
       '<select id="browseTopicSort"><option value="time">最新发帖</option><option value="hot">热门</option></select>';
@@ -2308,13 +2357,19 @@ function renderBrowseSourceExtra() {
       browseState.sort = event.target.value;
       if (browseState.topicId) browseFetchFeed(true);
     };
+    $('#browseTopicSort').value = browseState.sort || 'time';
     if (browseState.topicsLoaded) renderBrowseTopicOptions(browseState.topics || []);
   } else if (browseState.source === 'user') {
-    box.innerHTML = '<input id="browseUidInput" placeholder="微博 UID（纯数字）" value="' + browseEscape(browseState.uid) + '" />' +
-      '<button class="btn btn-primary btn-sm" id="browseUidGo">查看主页</button>';
+    box.innerHTML = '<input id="browseUidInput" placeholder="微博 UID（纯数字）" inputmode="numeric" maxlength="25" autocomplete="off" value="' + browseEscape(browseState.uid) + '" />' +
+      '<button type="button" class="btn btn-primary btn-sm" id="browseUidGo">查看主页</button>';
     const input = $('#browseUidInput');
-    input.onkeydown = function (event) { if (event.key === 'Enter') { browseState.uid = input.value.trim(); browseFetchFeed(true); } };
-    $('#browseUidGo').onclick = function () { browseState.uid = input.value.trim(); browseFetchFeed(true); };
+    const goUser = function () {
+      browseState.uid = input.value.trim();
+      if (!/^\d{1,25}$/.test(browseState.uid)) { toast('请输入纯数字微博 UID', 'warn'); input.focus(); return; }
+      browseFetchFeed(true);
+    };
+    input.onkeydown = function (event) { if (event.key === 'Enter' && !event.isComposing) goUser(); };
+    $('#browseUidGo').onclick = goUser;
   } else {
     box.innerHTML = '';
   }
@@ -2322,16 +2377,32 @@ function renderBrowseSourceExtra() {
 
 async function loadBrowseTopics() {
   const select = $('#browseTopicSelect');
-  if (!browseState.accountId) return;
-  if (select) select.innerHTML = '<option value="">加载关注超话…</option>';
+  const accountId = browseState.accountId;
+  if (!accountId) return;
+  const seq = ++browseState.topicsSeq;
+  if (select) { select.disabled = true; select.innerHTML = '<option value="">加载关注超话…</option>'; }
   try {
-    const data = await browseRequest('/api/browse/topics?account_id=' + browseState.accountId);
+    const data = await browseRequest('/api/browse/topics?account_id=' + accountId);
+    if (seq !== browseState.topicsSeq || accountId !== browseState.accountId) return;
     browseState.topics = data.topics || [];
     browseState.topicsLoaded = true;
+    if (browseState.topicId && !browseState.topics.some(function (t) { return t.id === browseState.topicId; })) {
+      browseState.topicId = '';
+    }
     renderBrowseTopicOptions(browseState.topics);
+    if (browseState.source === 'topic' && !browseState.topicId) {
+      $('#browseFeed').innerHTML = '<div class="ai-placeholder"><span class="ai-placeholder-icon">💬</span><p>' +
+        (browseState.topics.length ? '选择一个超话，看看里面的最新讨论' : '这个账号还没有关注超话') + '</p></div>';
+      $('#browseFeedMeta').textContent = '超话列表来自账号关注';
+    }
   } catch (e) {
+    if (seq !== browseState.topicsSeq) return;
     toast('超话列表加载失败：' + (e.message || ''), 'err');
-    if (select) select.innerHTML = '<option value="">加载失败，点刷新重试</option>';
+    const current = $('#browseTopicSelect');
+    if (current) current.innerHTML = '<option value="">加载失败，点刷新重试</option>';
+  } finally {
+    const current = $('#browseTopicSelect');
+    if (current && seq === browseState.topicsSeq) current.disabled = false;
   }
 }
 
@@ -2347,48 +2418,73 @@ function renderBrowseTopicOptions(topics) {
 
 async function loadBrowseHot(force) {
   const list = $('#browseHotList');
-  if (!list || !browseState.accountId) return;
+  const accountId = browseState.accountId;
+  if (!list || !accountId) return;
+  const seq = ++browseState.hotSeq;
+  const refreshBtn = $('#browseHotRefresh');
+  if (refreshBtn) refreshBtn.disabled = true;
   list.innerHTML = '<div class="hint" style="padding:8px">加载热搜…</div>';
   try {
-    const data = await browseRequest('/api/browse/hot_search?account_id=' + browseState.accountId + (force ? '&refresh=true' : ''));
+    const data = await browseRequest('/api/browse/hot_search?account_id=' + accountId + (force ? '&refresh=true' : ''));
+    if (seq !== browseState.hotSeq || accountId !== browseState.accountId) return;
     const items = data.items || [];
-    if (!items.length) { list.innerHTML = '<div class="hint" style="padding:8px">热搜暂不可用</div>'; return; }
-    list.innerHTML = items.slice(0, 30).map(function (item, index) {
-      return '<button class="browse-hot-item' + (index < 3 ? ' top' : '') + '" data-word="' + browseEscape(item.word) + '" title="' + browseEscape(item.word) + '">' +
-        '<span class="rank">' + (item.rank || index + 1) + '</span>' +
+    if (data.warning) toast(data.warning, 'warn');
+    if (!items.length) {
+      list.innerHTML = '<div class="browse-comment-empty">热搜暂不可用 <button type="button" class="btn btn-ghost btn-sm" data-browse-retry="hot">重试</button></div>';
+      return;
+    }
+    list.innerHTML = items.slice(0, 50).map(function (item, index) {
+      return '<button type="button" class="browse-hot-item' + (index < 3 ? ' top' : '') + '" data-word="' + browseEscape(item.word) + '" title="' + browseEscape(item.word) + '">' +
+        '<span class="rank">' + browseEscape(item.rank || index + 1) + '</span>' +
         '<span class="word">' + browseEscape(item.word) + '</span>' +
-        '<span class="heat">' + (item.heat ? (item.heat > 10000 ? Math.round(item.heat / 10000) + 'w' : item.heat) : '') + '</span>' +
+        '<span class="heat">' + browseEscape(item.heat ? browseNum(item.heat) : '') + '</span>' +
         '</button>';
     }).join('');
     list.onclick = function (event) {
+      if (event.target.closest('[data-browse-retry]')) { loadBrowseHot(true); return; }
       const button = event.target.closest('.browse-hot-item');
       if (!button) return;
       browseState.q = button.dataset.word || '';
       browseSetSource('search');
-      const input = $('#browseSearchInput');
-      if (input) input.value = browseState.q;
-      browseFetchFeed(true);
     };
   } catch (e) {
-    list.innerHTML = '<div class="hint" style="padding:8px">' + browseEscape(e.message || '热搜加载失败') + '</div>';
+    if (seq !== browseState.hotSeq) return;
+    list.innerHTML = '<div class="browse-comment-empty">' + browseEscape(e.message || '热搜加载失败') +
+      ' <button type="button" class="btn btn-ghost btn-sm" data-browse-retry="hot">重试</button></div>';
+    list.onclick = function (event) {
+      if (event.target.closest('[data-browse-retry]')) loadBrowseHot(true);
+    };
+  } finally {
+    if (refreshBtn && seq === browseState.hotSeq) refreshBtn.disabled = false;
   }
 }
 
 async function browseFetchFeed(reset) {
   if (!browseState.accountId) { toast('请先选择刷博账号', 'err'); return; }
-  if (browseState.loading) return;
+  if (!reset && browseState.loading) return;
+  if (browseState.source === 'hot') { loadBrowseHot(false); return; }
   if (browseState.source === 'topic' && !browseState.topicId) { toast('请先选择一个超话', 'warn'); return; }
-  if (browseState.source === 'user' && !browseState.uid) { toast('请输入微博 UID', 'warn'); return; }
+  if (browseState.source === 'user' && !/^\d{1,25}$/.test(browseState.uid || '')) { toast('请输入纯数字微博 UID', 'warn'); return; }
   if (browseState.source === 'search' && !browseState.q) { toast('请输入搜索关键词', 'warn'); return; }
+  const seq = ++browseState.feedSeq;
+  if (browseState.feedAbort) browseState.feedAbort.abort();
+  const controller = window.AbortController ? new AbortController() : null;
+  browseState.feedAbort = controller;
   browseState.loading = true;
   const feed = $('#browseFeed');
+  const moreBtn = $('#browseLoadMore');
+  const refreshBtn = $('#browseRefresh');
   const previousScroll = reset ? 0 : feed.scrollTop;
   feed.hidden = false;
+  if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = reset ? '加载更多' : '加载中…'; }
+  if (refreshBtn) refreshBtn.disabled = true;
   if (reset) {
     browseState.cursor = '';
     browseState.posts = [];
+    browseState.hasMore = false;
     feed.innerHTML = skeleton(4);
-    $('#browseLoadMore').hidden = true;
+    if (moreBtn) moreBtn.hidden = true;
+    $('#browseFeedMeta').textContent = '正在加载…';
   }
   const body = {
     account_id: browseState.accountId,
@@ -2402,31 +2498,48 @@ async function browseFetchFeed(reset) {
     unread: browseState.source === 'home' && !!(($('#browseOnlyNew') || {}).checked) && reset,
   };
   try {
-    const data = await browsePostJson('/api/browse/feed', body);
+    const data = await browsePostJson('/api/browse/feed', body, controller ? controller.signal : null);
+    if (seq !== browseState.feedSeq) return;
     const incoming = data.posts || [];
+    let added = 0;
     if (reset) {
       browseState.posts = incoming;
+      added = incoming.length;
     } else {
       const seen = {};
       browseState.posts.forEach(function (post) { seen[post.mid] = true; });
-      incoming.forEach(function (post) { if (!seen[post.mid]) { seen[post.mid] = true; browseState.posts.push(post); } });
+      incoming.forEach(function (post) {
+        if (!seen[post.mid]) { seen[post.mid] = true; browseState.posts.push(post); added++; }
+      });
     }
-    browseState.cursor = data.cursor || '';
-    browseState.hasMore = !!data.has_more && incoming.length > 0;
+    const nextCursor = data.cursor || '';
+    browseState.hasMore = !!data.has_more && incoming.length > 0 && nextCursor !== body.cursor && added > 0;
+    browseState.cursor = nextCursor;
     renderBrowseFeed();
     feed.scrollTop = previousScroll;
     $('#browseFeedMeta').textContent = browseState.posts.length + ' 条 · ' +
       (data.fetched_at ? '更新于 ' + String(data.fetched_at).slice(5, 16) : '') +
-      (browseState.source === 'home' && body.unread ? ' · 只看新内容' : '');
-    $('#browseLoadMore').hidden = !browseState.hasMore;
+      (browseState.source === 'home' && body.unread ? ' · 只看新内容' : '') +
+      (!reset && added === 0 && incoming.length ? ' · 本页均为已显示内容' : '');
+    if (moreBtn) moreBtn.hidden = !browseState.hasMore;
     loadBrowseStats();
   } catch (e) {
+    if (seq !== browseState.feedSeq || browseIsAbort(e)) return;
     if (reset) {
-      feed.innerHTML = '<div class="ai-placeholder"><span class="ai-placeholder-icon">⚠️</span><p>' + browseEscape(e.message || '加载失败') + '</p></div>';
+      feed.innerHTML = '<div class="ai-placeholder"><span class="ai-placeholder-icon">⚠️</span><p>' +
+        browseEscape(e.message || '加载失败') + '</p>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-browse-retry="feed">重试</button></div>';
+      $('#browseFeedMeta').textContent = '加载失败';
+    } else if (moreBtn) {
+      moreBtn.hidden = false;
     }
     toast(e.message || '信息流加载失败', 'err');
   } finally {
-    browseState.loading = false;
+    if (seq === browseState.feedSeq) {
+      browseState.loading = false;
+      if (moreBtn) { moreBtn.disabled = false; moreBtn.textContent = '加载更多'; }
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
   }
 }
 
@@ -2452,10 +2565,10 @@ function browsePostCard(post) {
   }).join('');
   const pics = (post.pics || []).slice(0, 9).map(function (url) {
     const safe = browseEscape(browseImage(url));
-    return '<img src="' + safe + '" alt="" loading="lazy" referrerpolicy="no-referrer" data-browse-lightbox="' + safe + '" onerror="this.style.display=\'none\'" />';
+    return '<img src="' + safe + '" alt="微博配图，点击查看大图" tabindex="0" role="button" loading="lazy" referrerpolicy="no-referrer" data-browse-lightbox="' + safe + '" onerror="this.classList.add(\'browse-img-broken\');this.alt=\'图片加载失败\'" />';
   }).join('');
   const video = post.video && post.video.cover
-    ? '<a class="browse-video" href="' + browseEscape(post.video.url) + '" target="_blank" rel="noopener">' +
+    ? '<a class="browse-video" href="' + browseEscape(browseSafeHref(post.video.url)) + '" target="_blank" rel="noopener">' +
         '<img src="' + browseEscape(browseImage(post.video.cover)) + '" alt="" loading="lazy" />' +
         '<span class="play">▶</span>' +
         (post.video.title ? '<span class="caption">' + browseEscape(post.video.title) + '</span>' : '') +
@@ -2469,7 +2582,9 @@ function browsePostCard(post) {
     '<header class="browse-post-head">' +
       '<img class="browse-avatar" src="' + browseEscape(browseImage(author.avatar, '/default-avatar.svg')) + '" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src=\'/default-avatar.svg\'" />' +
       '<div class="browse-meta">' +
-        '<div class="browse-author">' + browseEscape(author.name || '未知用户') +
+        '<div class="browse-author">' + (author.id
+          ? '<button type="button" class="browse-author-btn" data-author-uid="' + browseEscape(author.id) + '" title="看 TA 的主页">' + browseEscape(author.name || '未知用户') + '</button>'
+          : browseEscape(author.name || '未知用户')) +
           (author.verified ? '<span class="verified" title="认证账号">✔</span>' : '') +
           (post.is_new ? '<span class="browse-new-badge">新</span>' : '') +
         '</div>' +
@@ -2482,22 +2597,22 @@ function browsePostCard(post) {
       '<time class="browse-time">' + browseEscape(String(post.created_at || '').slice(5, 16)) + '</time>' +
     '</header>' +
     (post.text ? '<div class="browse-text' + (isLong ? ' is-collapsed' : '') + '">' + browseTextHtml(post, true) + '</div>' +
-      (isLong ? '<button class="btn btn-ghost btn-sm browse-expand" data-action="expand">展开全文</button>' : '') : '') +
+      (isLong ? '<button type="button" class="btn btn-ghost btn-sm browse-expand" data-action="expand" aria-expanded="false">展开全文</button>' : '') : '') +
     quote +
-    (pics ? '<div class="browse-pics">' + pics + '</div>' : '') +
+    (pics ? '<div class="browse-pics' + ((post.pics || []).length === 1 ? ' single' : '') + '">' + pics + '</div>' : '') +
     video +
     (tags ? '<div class="browse-tags">' + tags + '</div>' : '') +
     '<footer class="browse-post-foot">' +
-      '<span class="stat">🔁 ' + (stats.reposts || 0) + '</span>' +
-      '<span class="stat">💬 ' + (stats.comments || 0) + '</span>' +
-      '<span class="stat">❤️ ' + (stats.likes || 0) + '</span>' +
+      '<span class="stat">🔁 ' + browseNum(stats.reposts) + '</span>' +
+      '<span class="stat">💬 ' + browseNum(stats.comments) + '</span>' +
+      '<span class="stat">❤️ ' + browseNum(stats.likes) + '</span>' +
       scoreHtml +
       '<span class="browse-post-actions">' +
         '<button class="browse-act" data-action="explain">AI 解读</button>' +
         '<button class="browse-act" data-action="comments">评论</button>' +
         '<button class="browse-act' + (liked ? ' on' : '') + '" data-action="like">' + (liked ? '已赞' : '点赞') + '</button>' +
         '<button class="browse-act' + (favorited ? ' on' : '') + '" data-action="favorite">' + (favorited ? '已收藏' : '收藏') + '</button>' +
-        '<a class="browse-act" href="' + browseEscape(post.url || '#') + '" target="_blank" rel="noopener">原文 ↗</a>' +
+        '<a class="browse-act" href="' + browseEscape(browseSafeHref(post.url)) + '" target="_blank" rel="noopener">原文 ↗</a>' +
       '</span>' +
     '</footer>' +
   '</article>';
@@ -2507,7 +2622,8 @@ function renderBrowseFeed() {
   const feed = $('#browseFeed');
   if (!feed) return;
   if (!browseState.posts.length) {
-    feed.innerHTML = '<div class="ai-placeholder"><span class="ai-placeholder-icon">🫧</span><p>这一页没有内容，换个信息源或稍后再试</p></div>';
+    feed.innerHTML = '<div class="ai-placeholder"><span class="ai-placeholder-icon">🫧</span><p>这一页没有内容，换个信息源或稍后再试</p>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-browse-retry="feed">重新加载</button></div>';
     return;
   }
   feed.innerHTML = browseState.posts.map(browsePostCard).join('');
@@ -2520,6 +2636,9 @@ function browseFindPost(mid) {
 async function browseAction(mid, action, button) {
   const post = browseFindPost(mid);
   if (!post) return;
+  const pendingKey = mid + ':' + action;
+  if (browseState.pendingActions[pendingKey]) return;
+  browseState.pendingActions[pendingKey] = true;
   const stateAction = action === 'like' ? (post.liked ? 'unlike' : 'like') : (post.favorited ? 'unfavorite' : 'favorite');
   if (button) { button.disabled = true; }
   try {
@@ -2537,6 +2656,7 @@ async function browseAction(mid, action, button) {
   } catch (e) {
     toast(e.message || '操作失败', 'err');
   } finally {
+    delete browseState.pendingActions[pendingKey];
     if (button) { button.disabled = false; }
   }
 }
@@ -2546,6 +2666,8 @@ let browseCommentsMid = '';
 
 async function browseShowComments(mid) {
   browseCommentsMid = mid;
+  const seq = ++browseState.commentsSeq;
+  const accountId = browseState.accountId;
   $('#browseCommentsTitle').textContent = '评论';
   $('#browseCommentsPost').innerHTML = '<div class="ai-summary-loading"><span class="qr-spinner"></span> 正在读取微博与评论</div>';
   $('#browseCommentsMeta').textContent = '';
@@ -2554,12 +2676,23 @@ async function browseShowComments(mid) {
   $('#browseCommentsOpen').href = 'https://weibo.com/detail/' + encodeURIComponent(mid);
   $('#browseCommentsModal').hidden = false;
   document.body.classList.add('modal-open');
+  const commentsCloseBtn = $('#browseCommentsClose');
+  if (commentsCloseBtn) commentsCloseBtn.focus();
+  const aiBtn = $('#browseCommentsAi');
+  if (aiBtn) aiBtn.disabled = true;
   try {
     const data = await browseRequest('/api/browse/post/' + encodeURIComponent(mid) +
-      '?account_id=' + browseState.accountId + '&comments=20');
+      '?account_id=' + accountId + '&comments=20');
+    if (seq !== browseState.commentsSeq) return;
     renderBrowseComments(data.post || {}, data.comments || []);
+    if (data.warning) $('#browseCommentsHint').textContent = data.warning;
+    if (aiBtn) aiBtn.disabled = false;
   } catch (e) {
+    if (seq !== browseState.commentsSeq) return;
     $('#browseCommentsPost').innerHTML = '<div class="ai-summary-error">' + browseEscape(e.message || '读取失败') + '</div>';
+    $('#browseCommentsList').innerHTML = '<div class="browse-comment-empty"><button type="button" class="btn btn-ghost btn-sm" id="browseCommentsRetry">重试</button></div>';
+    const retry = $('#browseCommentsRetry');
+    if (retry) retry.onclick = function () { browseShowComments(mid); };
   }
 }
 
@@ -2569,7 +2702,7 @@ function renderBrowseComments(post, comments) {
   $('#browseCommentsPost').innerHTML =
     '<div class="cp-head"><b>' + browseEscape(author.name || '未知用户') + '</b>' +
       '<span>' + browseEscape(String(post.created_at || '').slice(5, 16)) + '</span>' +
-      '<span>🔁 ' + (stats.reposts || 0) + ' · 💬 ' + (stats.comments || 0) + ' · ❤️ ' + (stats.likes || 0) + '</span>' +
+      '<span>🔁 ' + browseNum(stats.reposts) + ' · 💬 ' + browseNum(stats.comments) + ' · ❤️ ' + browseNum(stats.likes) + '</span>' +
     '</div>' + linkifyText(esc(String(post.text || '').slice(0, 600)));
   $('#browseCommentsMeta').textContent = comments.length ? ('评论样本 · ' + comments.length + ' 条') : '暂时没有取到评论';
   if (!comments.length) {
@@ -2581,7 +2714,7 @@ function renderBrowseComments(post, comments) {
     return '<div class="browse-comment">' +
       '<div class="browse-comment-head"><b>' + browseEscape(user.name || '匿名') + '</b>' +
         '<span>' + browseEscape(String(item.created_at || '').slice(5, 16)) + '</span>' +
-        '<span class="likes">❤️ ' + (item.likes || 0) + '</span></div>' +
+        '<span class="likes">❤️ ' + browseNum(item.likes) + '</span></div>' +
       '<div>' + linkifyText(esc(item.text || '')) + '</div>' +
     '</div>';
   }).join('');
@@ -2589,6 +2722,8 @@ function renderBrowseComments(post, comments) {
 
 async function browseOpenArchive(kind) {
   browseState.archiveKind = kind;
+  const seq = ++browseState.archiveSeq;
+  const accountId = browseState.accountId;
   $('#browseArchiveTitle').textContent = kind === 'history' ? '浏览历史' : '早报存档';
   $('#browseArchiveEyebrow').textContent = kind === 'history' ? '最近读过' : 'AI 早报';
   const list = $('#browseArchiveList');
@@ -2597,7 +2732,8 @@ async function browseOpenArchive(kind) {
   document.body.classList.add('modal-open');
   try {
     if (kind === 'history') {
-      const data = await browseRequest('/api/browse/history?account_id=' + browseState.accountId + '&limit=50');
+      const data = await browseRequest('/api/browse/history?account_id=' + accountId + '&limit=50');
+      if (seq !== browseState.archiveSeq) return;
       const items = data.items || [];
       if (!items.length) {
         list.innerHTML = '<div class="browse-comment-empty">还没有浏览记录，先去刷几条微博</div>';
@@ -2616,11 +2752,12 @@ async function browseOpenArchive(kind) {
       list.onclick = function (event) {
         const button = event.target.closest('.browse-archive-item');
         if (!button) return;
-        $('#browseArchiveModal').hidden = true;
+        browseCloseModal('browseArchiveModal');
         browseShowComments(button.dataset.mid);
       };
     } else {
-      const data = await browseRequest('/api/browse/digests?account_id=' + browseState.accountId + '&limit=30');
+      const data = await browseRequest('/api/browse/digests?account_id=' + accountId + '&limit=30');
+      if (seq !== browseState.archiveSeq) return;
       const items = data.items || [];
       if (!items.length) {
         list.innerHTML = '<div class="browse-comment-empty">还没有早报，点「AI 早报」生成第一份</div>';
@@ -2638,7 +2775,7 @@ async function browseOpenArchive(kind) {
         if (!button) return;
         const item = items[Number(button.dataset.idx)];
         if (!item) return;
-        $('#browseArchiveModal').hidden = true;
+        browseCloseModal('browseArchiveModal');
         browseReaderOpen('早报存档', item.title || 'AI 微博早报', String(item.created_at || '').slice(5, 16));
         $('#browseReaderBody').innerHTML = formatAiSummary(item.summary || '');
         browseState.reader.text = item.summary || '';
@@ -2646,11 +2783,223 @@ async function browseOpenArchive(kind) {
         $('#browseReaderBadge').className = 'run-state-badge success';
         $('#browseReaderBadge').textContent = '存档';
         $('#browseDraftComment').hidden = true;
+        const copyBtn = $('#browseReaderCopy');
+        const pushBtn = $('#browseReaderPush');
+        if (copyBtn) copyBtn.disabled = !item.summary;
+        if (pushBtn) pushBtn.disabled = !item.summary;
         $('#browseReaderModal').dataset.mid = '';
       };
     }
   } catch (e) {
+    if (seq !== browseState.archiveSeq) return;
     list.innerHTML = '<div class="ai-summary-error">' + browseEscape(e.message || '读取记录失败') + '</div>';
+  }
+}
+
+/* ===== v1.4.1 消息中心 / 账号中心 ===== */
+var BROWSE_CENTER_TABS = {
+  messages: [['mentions', '@我'], ['comments', '收到的评论'], ['likes', '收到的赞'], ['dm', '私信']],
+  social: [['following', '我关注的'], ['fans', '粉丝']],
+  favorites: [['favorites', '我的收藏']],
+  search: [['search', '找用户']],
+};
+var browseCenterState = {group: 'messages', tab: 'mentions', page: 1, hasMore: false, q: '', loading: false, seq: 0, profileSeq: 0, seen: {}};
+
+function browseCenterTitle(group) {
+  return {messages: '消息中心', social: '关注 / 粉丝', favorites: '我的收藏', search: '找用户'}[group] || '账号中心';
+}
+
+async function browseOpenCenter(group) {
+  if (!browseState.accountId) { toast('请先选择刷博账号', 'err'); return; }
+  browseCenterState.group = group;
+  browseCenterState.tab = (BROWSE_CENTER_TABS[group] || [['mentions']])[0][0];
+  browseCenterState.page = 1;
+  browseCenterState.seen = {};
+  const searchInput = $('#browseCenterSearchInput');
+  if (searchInput) searchInput.value = group === 'search' ? browseCenterState.q : '';
+  $('#browseCenterTitle').textContent = browseCenterTitle(group);
+  $('#browseCenterModal').hidden = false;
+  document.body.classList.add('modal-open');
+  const centerCloseBtn = $('#browseCenterClose');
+  if (centerCloseBtn) centerCloseBtn.focus();
+  renderBrowseCenterTabs();
+  loadBrowseCenterProfile();
+  loadBrowseCenterList(true);
+}
+
+function renderBrowseCenterTabs() {
+  const tabs = BROWSE_CENTER_TABS[browseCenterState.group] || [];
+  $('#browseCenterTabs').innerHTML = tabs.map(function (pair) {
+    return '<button class="browse-center-tab' + (pair[0] === browseCenterState.tab ? ' active' : '') +
+      '" data-tab="' + pair[0] + '">' + pair[1] + '</button>';
+  }).join('');
+  $('#browseCenterSearch').hidden = browseCenterState.group !== 'search';
+  $$('#browseCenterTabs .browse-center-tab').forEach(function (btn) {
+    btn.onclick = function () {
+      if (browseCenterState.tab === btn.dataset.tab && !browseCenterState.loading) return;
+      browseCenterState.tab = btn.dataset.tab;
+      browseCenterState.page = 1;
+      browseCenterState.seen = {};
+      renderBrowseCenterTabs();
+      loadBrowseCenterList(true);
+    };
+  });
+}
+
+async function loadBrowseCenterProfile() {
+  const box = $('#browseCenterProfile');
+  const accountId = browseState.accountId;
+  const seq = ++browseCenterState.profileSeq;
+  box.innerHTML = '<span class="hint">正在读取账号资料…</span>';
+  try {
+    const data = await browseRequest('/api/browse/me?account_id=' + accountId);
+    if (seq !== browseCenterState.profileSeq || accountId !== browseState.accountId) return;
+    const p = data.profile || {};
+    box.innerHTML = '<img src="' + browseEscape(browseImage(p.avatar)) + '" alt="" />' +
+      '<div><div class="bc-name">' + browseEscape(p.name || '微博账号') + (p.verified ? ' ✓' : '') + '</div>' +
+      '<div class="bc-sub">关注 ' + (p.following_count || 0) + ' · 粉丝 ' + (p.followers || 0) +
+      ' · 微博 ' + browseNum(p.statuses) + (p.description ? '<br>' + browseEscape(p.description) : '') + '</div></div>';
+  } catch (e) {
+    if (seq !== browseCenterState.profileSeq) return;
+    box.innerHTML = '<span class="hint">资料读取失败：' + browseEscape(e.message || '') + '</span>';
+  }
+}
+
+function browseCenterUserItem(user) {
+  return '<button class="browse-center-item" data-uid="' + browseEscape(user.id) + '">' +
+    '<img src="' + browseEscape(browseImage(user.avatar)) + '" alt="" />' +
+    '<span class="browse-center-main"><b>' + browseEscape(user.name || '未知用户') + (user.verified ? ' ✓' : '') + '</b>' +
+    '<p>' + browseEscape(user.description || user.verified_reason || '') + '</p></span>' +
+    '<span class="browse-center-side">粉丝 ' + browseNum(user.followers) + '<br>' +
+    (user.following ? '已关注' : (user.follow_me ? '关注了你' : '')) + '</span></button>';
+}
+
+function browseCenterMessageItem(item) {
+  const author = item.author || {};
+  const clickable = item.mid ? 'button' : 'div';
+  return '<' + clickable + ' class="browse-center-item"' + (item.mid ? ' data-mid="' + browseEscape(item.mid) + '"' : '') + '>' +
+    '<img src="' + browseEscape(browseImage(author.avatar)) + '" alt="" />' +
+    '<span class="browse-center-main"><b>' + browseEscape(author.name || '未知用户') + '</b>' +
+    '<p>' + browseEscape(item.text || item.post_text || '') + '</p></span>' +
+    '<span class="browse-center-side">' + browseEscape(String(item.created_at || '').slice(5, 16)) +
+    (item.unread ? '<br><span class="browse-center-unread">' + item.unread + '</span>' : '') + '</span></' + clickable + '>';
+}
+
+async function loadBrowseCenterList(reset, append) {
+  if (!append && browseCenterState.loading && !reset) return;
+  const seq = ++browseCenterState.seq;
+  const accountId = browseState.accountId;
+  const group = browseCenterState.group;
+  const tab = browseCenterState.tab;
+  const page = append ? browseCenterState.page + 1 : 1;
+  const list = $('#browseCenterList');
+  const meta = $('#browseCenterMeta');
+  const moreBtn = $('#browseCenterMore');
+  browseCenterState.loading = true;
+  if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = append ? '加载中…' : '加载更多'; }
+  $$('#browseCenterTabs .browse-center-tab').forEach(function (btn) { btn.disabled = true; });
+  if (reset) {
+    browseCenterState.page = 1;
+    browseCenterState.seen = {};
+    list.innerHTML = '<div class="ai-summary-loading"><span class="qr-spinner"></span> 正在读取</div>';
+    meta.textContent = '';
+    if (moreBtn) moreBtn.hidden = true;
+  }
+  try {
+    let data;
+    let html = '';
+    let count = 0;
+    let totalText = '';
+    if (group === 'messages') {
+      data = await browseRequest('/api/browse/messages?account_id=' + accountId + '&kind=' + tab + '&page=' + page);
+      const items = (data.items || []).filter(function (item) {
+        const key = 'm:' + (item.id || item.mid || (item.author || {}).id + ':' + item.text);
+        if (browseCenterState.seen[key]) return false;
+        browseCenterState.seen[key] = true;
+        return true;
+      });
+      count = items.length;
+      html = items.map(browseCenterMessageItem).join('');
+      totalText = '第 ' + page + ' 页' + (data.unread ? ' · 未读 ' + data.unread : '');
+    } else if (group === 'favorites') {
+      data = await browseRequest('/api/browse/favorites?account_id=' + accountId + '&page=' + page);
+      const posts = (data.posts || []).filter(function (post) {
+        const key = 'p:' + post.mid;
+        if (browseCenterState.seen[key]) return false;
+        browseCenterState.seen[key] = true;
+        return true;
+      });
+      count = posts.length;
+      html = posts.map(function (post) {
+        return browseCenterMessageItem({mid: post.mid, author: post.author, text: post.text, created_at: post.created_at});
+      }).join('');
+      totalText = '第 ' + page + ' 页收藏';
+    } else {
+      const q = group === 'search' ? browseCenterState.q : '';
+      if (group === 'search' && !q) {
+        meta.textContent = '输入昵称关键词后搜索，点击用户可看其主页微博';
+        list.innerHTML = '<div class="browse-comment-empty">先输入关键词</div>';
+        browseCenterState.hasMore = false;
+        if (moreBtn) moreBtn.hidden = true;
+        return;
+      }
+      data = await browseRequest('/api/browse/social?account_id=' + accountId +
+        '&kind=' + tab + '&page=' + page + (q ? '&q=' + encodeURIComponent(q) : ''));
+      const users = (data.users || []).filter(function (user) {
+        const key = 'u:' + user.id;
+        if (!user.id || browseCenterState.seen[key]) return false;
+        browseCenterState.seen[key] = true;
+        return true;
+      });
+      count = users.length;
+      html = users.map(browseCenterUserItem).join('');
+      totalText = '共 ' + browseNum(data.total || users.length) + ' 人 · 第 ' + page + ' 页，点击看主页微博';
+    }
+    if (seq !== browseCenterState.seq || accountId !== browseState.accountId) return;
+    browseCenterState.page = page;
+    browseCenterState.hasMore = !!data.has_more && count > 0;
+    if (append) {
+      if (html) list.insertAdjacentHTML('beforeend', html);
+      if (!count) browseCenterState.hasMore = false;
+    } else {
+      list.innerHTML = html || ('<div class="browse-comment-empty">' +
+        (group === 'favorites' ? '还没有收藏的微博，刷博时点「收藏」即可' : '暂时没有内容') + '</div>');
+    }
+    meta.textContent = (append || count) ? totalText : '暂时没有内容';
+    if (moreBtn) moreBtn.hidden = !browseCenterState.hasMore;
+    list.onclick = function (event) {
+      const userBtn = event.target.closest('[data-uid]');
+      if (userBtn) {
+        browseCloseModal('browseCenterModal');
+        browseState.uid = userBtn.dataset.uid;
+        browseSetSource('user');
+        return;
+      }
+      const postBtn = event.target.closest('[data-mid]');
+      if (postBtn) {
+        browseCloseModal('browseCenterModal');
+        browseShowComments(postBtn.dataset.mid);
+      }
+    };
+  } catch (e) {
+    if (seq !== browseCenterState.seq) return;
+    if (append) {
+      toast(e.message || '加载更多失败', 'err');
+      if (moreBtn) moreBtn.hidden = false;
+    } else {
+      meta.textContent = '';
+      list.innerHTML = '<div class="ai-summary-error">' + browseEscape(e.message || '读取失败') + '</div>' +
+        '<div class="browse-comment-empty"><button type="button" class="btn btn-ghost btn-sm" id="browseCenterRetry">重试</button></div>';
+      const retry = $('#browseCenterRetry');
+      if (retry) retry.onclick = function () { loadBrowseCenterList(true); };
+      if (moreBtn) moreBtn.hidden = true;
+    }
+  } finally {
+    if (seq === browseCenterState.seq) {
+      browseCenterState.loading = false;
+      if (moreBtn) { moreBtn.disabled = false; moreBtn.textContent = '加载更多'; }
+      $$('#browseCenterTabs .browse-center-tab').forEach(function (btn) { btn.disabled = false; });
+    }
   }
 }
 
@@ -2664,26 +3013,40 @@ function browseReaderOpen(eyebrow, title, sub) {
   $('#browseReaderBadge').className = 'run-state-badge running';
   $('#browseReaderBadge').textContent = '生成中';
   $('#browseDraftComment').hidden = true;
+  const copyBtn = $('#browseReaderCopy');
+  const pushBtn = $('#browseReaderPush');
+  if (copyBtn) copyBtn.disabled = true;
+  if (pushBtn) pushBtn.disabled = true;
   browseState.reader = {text: '', mode: '', mid: ''};
   $('#browseReaderModal').hidden = false;
   document.body.classList.add('modal-open');
 }
 
 function browseReaderClose() {
-  $('#browseReaderModal').hidden = true;
-  document.body.classList.remove('modal-open');
+  browseState.readerSeq++;
+  if (browseState.readerAbort) browseState.readerAbort.abort();
+  browseCloseModal('browseReaderModal');
 }
 
 async function browseStreamInto(path, payload, mode, mid) {
   const body = $('#browseReaderBody');
+  const seq = ++browseState.readerSeq;
+  if (browseState.readerAbort) browseState.readerAbort.abort();
+  const controller = window.AbortController ? new AbortController() : null;
+  browseState.readerAbort = controller;
   browseState.reader.mode = mode;
   browseState.reader.mid = mid || '';
   body.classList.add('streaming');
+  const stopBtn = $('#browseReaderStop');
+  if (stopBtn) stopBtn.hidden = false;
   let text = '';
   try {
     const response = await fetch(path, {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+      signal: controller ? controller.signal : undefined,
     });
+    if (response.status === 401) { gotoLogin(); throw new Error('未登录'); }
     const type = response.headers.get('content-type') || '';
     if (!response.ok || !type.includes('text/event-stream')) {
       let data = null;
@@ -2692,6 +3055,7 @@ async function browseStreamInto(path, payload, mode, mid) {
     }
     let error = '';
     await consumeEventStream(response, function (event) {
+      if (seq !== browseState.readerSeq) return;
       if (event.text) {
         text += event.text;
         body.innerHTML = formatAiSummary(text);
@@ -2699,19 +3063,38 @@ async function browseStreamInto(path, payload, mode, mid) {
       }
       if (event.error) error = event.error;
     });
-    if (error) throw new Error(error);
+    if (seq !== browseState.readerSeq) return text;
+    if (error && !text.trim()) throw new Error(error);
     if (!text.trim()) throw new Error('AI 没有返回正文，请重试');
     browseState.reader.text = text;
     $('#browseReaderBadge').className = 'run-state-badge success';
-    $('#browseReaderBadge').textContent = '完成';
+    $('#browseReaderBadge').textContent = error ? '部分完成' : '完成';
+    if (error) toast('AI 输出中断，已保留已生成部分：' + error, 'warn');
+    const copyBtn = $('#browseReaderCopy');
+    const pushBtn = $('#browseReaderPush');
+    if (copyBtn) copyBtn.disabled = false;
+    if (pushBtn) pushBtn.disabled = false;
     return text;
   } catch (e) {
-    body.innerHTML = '<div class="ai-summary-error">' + browseEscape(e.message || '生成失败') + '</div>';
+    if (seq !== browseState.readerSeq || browseIsAbort(e)) return text;
+    body.innerHTML = (text.trim() ? formatAiSummary(text) : '') +
+      '<div class="ai-summary-error">' + browseEscape(e.message || '生成失败') + '，可关闭后重试</div>';
+    if (text.trim()) {
+      browseState.reader.text = text;
+      const copyBtn = $('#browseReaderCopy');
+      const pushBtn = $('#browseReaderPush');
+      if (copyBtn) copyBtn.disabled = false;
+      if (pushBtn) pushBtn.disabled = false;
+    }
     $('#browseReaderBadge').className = 'run-state-badge failed';
-    $('#browseReaderBadge').textContent = '失败';
+    $('#browseReaderBadge').textContent = text.trim() ? '部分完成' : '失败';
     throw e;
   } finally {
-    body.classList.remove('streaming');
+    if (seq === browseState.readerSeq) {
+      body.classList.remove('streaming');
+      const stopBtn = $('#browseReaderStop');
+      if (stopBtn) stopBtn.hidden = true;
+    }
   }
 }
 
@@ -2720,16 +3103,19 @@ async function browseExplain(mid) {
   const author = (post && (post.author || {}).name) || '这条微博';
   const timeText = post ? String(post.created_at || '').slice(5, 16) : '将实时读取原文';
   browseReaderOpen('AI 解读', '这条微博值不值得看？', author + ' · ' + timeText);
-  $('#browseDraftComment').hidden = false;
   $('#browseReaderModal').dataset.mid = mid;
   try {
-    await browseStreamInto('/api/browse/ai/explain',
+    const text = await browseStreamInto('/api/browse/ai/explain',
       {account_id: browseState.accountId, mid: mid, comments: 8}, 'explain', mid);
+    if (text && browseState.reader.mid === mid) $('#browseDraftComment').hidden = false;
   } catch (e) { /* 已在弹窗内提示 */ }
 }
 
 async function browseDigest() {
   if (!browseState.accountId) { toast('请先选择账号', 'err'); return; }
+  if (browseState.source === 'search' && !browseState.q) { toast('请先输入搜索关键词', 'warn'); return; }
+  if (browseState.source === 'topic' && !browseState.topicId) { toast('请先选择一个超话', 'warn'); return; }
+  if (browseState.source === 'user' && !/^\d{1,25}$/.test(browseState.uid || '')) { toast('请输入纯数字微博 UID', 'warn'); return; }
   const source = browseState.source === 'hot' ? 'hot' : browseState.source;
   const sampleLabel = source === 'hot' ? '热搜 + 推荐' : ('样本 ' + browseState.posts.length + ' 条');
   browseReaderOpen('AI 早报', '今天微博上发生了什么？', BROWSE_SOURCE_LABEL[source] + ' · ' + sampleLabel);
@@ -2784,6 +3170,9 @@ async function browseCurate() {
     return;
   }
   browseState.aiBusy = true;
+  const seq = ++browseState.curateSeq;
+  const accountId = browseState.accountId;
+  const sourceSnapshot = browseState.source;
   const button = $('#browseAiCurate');
   const old = button.innerHTML;
   button.disabled = true;
@@ -2803,17 +3192,23 @@ async function browseCurate() {
       mids: mids,
       focus: ($('#browseAiFocus').value || '').trim(),
     });
+    if (seq !== browseState.curateSeq || accountId !== browseState.accountId || sourceSnapshot !== browseState.source) return;
     if (!data.ok) throw new Error(data.error || 'AI 精选失败');
     renderBrowseCurate(data);
     if (window.innerWidth <= 1280) {
       const panel = document.querySelector('.browse-ai');
-      if (panel) panel.scrollIntoView({behavior: 'smooth', block: 'start'});
+      if (panel) panel.scrollIntoView({behavior: browseScrollBehavior(), block: 'start'});
     }
   } catch (e) {
+    if (seq !== browseState.curateSeq) return;
     $('#browseAiBody').innerHTML = '<div class="ai-summary-error">' + browseEscape(e.message || 'AI 精选失败') + '</div>';
     toast(e.message || 'AI 精选失败', 'err');
+    if (window.innerWidth <= 1280) {
+      const panel = document.querySelector('.browse-ai');
+      if (panel) panel.scrollIntoView({behavior: browseScrollBehavior(), block: 'start'});
+    }
   } finally {
-    browseState.aiBusy = false;
+    if (seq === browseState.curateSeq) browseState.aiBusy = false;
     button.disabled = false;
     button.innerHTML = old;
   }
@@ -2839,7 +3234,7 @@ function renderBrowseCurate(data) {
       const post = pick.post || {};
       const author = (post.author || {}).name || '未知作者';
       const text = String(post.text || '').replace(/\s+/g, ' ').slice(0, 90);
-      return '<div class="browse-pick" data-mid="' + browseEscape(pick.mid) + '">' +
+      return '<div class="browse-pick" role="button" tabindex="0" aria-label="定位到这条微博" data-mid="' + browseEscape(pick.mid) + '">' +
         '<div class="browse-pick-head"><strong>' + (index + 1) + '. ' + browseEscape(author) + '</strong>' +
           '<span class="browse-score ' + (pick.score >= 70 ? '' : pick.score >= 40 ? 'mid' : 'low') + '">' + (fallback ? '热度 ' : 'AI ') + pick.score + '</span></div>' +
         '<div class="browse-pick-reason">' + browseEscape(pick.reason) + '</div>' +
@@ -2860,10 +3255,13 @@ function renderBrowseCurate(data) {
   $('#browsePushTg').disabled = false;
 
   $('#browseAiBody').querySelectorAll('.browse-pick').forEach(function (el) {
+    el.onkeydown = function (event) {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); el.click(); }
+    };
     el.onclick = function () {
       const card = document.querySelector('.browse-post[data-mid="' + el.dataset.mid + '"]');
       if (!card) { browseExplain(el.dataset.mid); return; }
-      card.scrollIntoView({behavior: 'smooth', block: 'center'});
+      card.scrollIntoView({behavior: browseScrollBehavior(), block: 'center'});
       card.classList.add('flash');
       setTimeout(function () { card.classList.remove('flash'); }, 1600);
     };
@@ -2895,14 +3293,19 @@ function renderBrowseCurate(data) {
 }
 
 async function loadBrowseStats() {
-  if (!browseState.accountId) return;
+  const accountId = browseState.accountId;
+  const seq = ++browseState.statsSeq;
+  if (!accountId) { $('#browseStats').innerHTML = ''; return; }
   try {
-    const data = await browseRequest('/api/browse/stats?account_id=' + browseState.accountId);
+    const data = await browseRequest('/api/browse/stats?account_id=' + accountId);
+    if (seq !== browseState.statsSeq || accountId !== browseState.accountId) return;
     $('#browseStats').innerHTML =
-      '<span>已读 <b>' + (data.posts || 0) + '</b></span>' +
-      '<span>AI 评分 <b>' + (data.scored || 0) + '</b></span>' +
-      '<span>互动 <b>' + (data.actions || 0) + '</b></span>';
-  } catch (e) { /* 静默 */ }
+      '<span>已读 <b>' + browseNum(data.posts) + '</b></span>' +
+      '<span>AI 评分 <b>' + browseNum(data.scored) + '</b></span>' +
+      '<span>互动 <b>' + browseNum(data.actions) + '</b></span>';
+  } catch (e) {
+    if (seq === browseState.statsSeq) $('#browseStats').innerHTML = '<span>统计暂不可用</span>';
+  }
 }
 
 async function browseCopyAi() {
@@ -2912,13 +3315,17 @@ async function browseCopyAi() {
 }
 
 async function browsePushAi() {
-  if (!browseState.aiText) return;
+  if (!browseState.aiText || browseState.pushBusy) return;
+  browseState.pushBusy = true;
+  const btn = $('#browsePushTg');
+  if (btn) btn.disabled = true;
   try {
     const data = await browsePostJson('/api/browse/push_tg', {
       account_id: browseState.accountId, title: 'AI 刷微博 · 精选', text: browseState.aiText,
     });
     toast(data.message || (data.ok ? '已推送' : '推送失败'), data.ok ? 'good' : 'err');
   } catch (e) { toast(e.message || '推送失败', 'err'); }
+  finally { browseState.pushBusy = false; if (btn) btn.disabled = !browseState.aiText; }
 }
 
 /* 事件绑定 */
@@ -2930,18 +3337,31 @@ async function browsePushAi() {
       browseRememberAccount(browseState.accountId);
       browseState.posts = [];
       browseState.cursor = '';
+      browseState.hasMore = false;
+      browseState.topicId = '';
       browseState.topicsLoaded = false;
       browseState.topics = [];
+      browseState.feedSeq++; browseState.hotSeq++; browseState.topicsSeq++;
+      browseState.commentsSeq++; browseState.archiveSeq++; browseState.statsSeq++;
+      browseState.curateSeq++;
+      if (browseState.feedAbort) browseState.feedAbort.abort();
+      browseCenterState.seq++; browseCenterState.profileSeq++;
       resetBrowseAiPanel('账号已切换，点「AI 精选」重新分析');
+      $('#browseStats').innerHTML = '';
+      $('#browseFeed').innerHTML = skeleton(4);
+      $('#browseLoadMore').hidden = true;
       updateBrowseAccountStatus();
       loadBrowseStats();
+      renderBrowseSourceExtra();
       if (browseState.source === 'hot') loadBrowseHot(false);
       else if (browseState.source === 'topic') loadBrowseTopics();
       else browseFetchFeed(true);
     };
   }
   $$('.browse-source').forEach(function (button) {
-    button.onclick = function () { browseSetSource(button.dataset.source); };
+    button.onclick = function () {
+      if (button.dataset.source !== browseState.source) browseSetSource(button.dataset.source);
+    };
   });
   const refresh = $('#browseRefresh');
   if (refresh) refresh.onclick = function () {
@@ -2950,7 +3370,9 @@ async function browsePushAi() {
     browseFetchFeed(true);
   };
   const onlyNew = $('#browseOnlyNew');
-  if (onlyNew) onlyNew.onchange = function () { browseFetchFeed(true); };
+  if (onlyNew) onlyNew.onchange = function () {
+    if (browseState.source === 'home') { resetBrowseAiPanel('样本已变化，点「AI 精选」重新分析'); browseFetchFeed(true); }
+  };
   const more = $('#browseLoadMore');
   if (more) more.onclick = function () { browseFetchFeed(false); };
   const hotRefresh = $('#browseHotRefresh');
@@ -2967,15 +3389,19 @@ async function browsePushAi() {
   const feed = $('#browseFeed');
   if (feed) {
     feed.addEventListener('click', function (event) {
+      if (event.target.closest('[data-browse-retry]')) { browseFetchFeed(true); return; }
+      const authorBtn = event.target.closest('[data-author-uid]');
+      if (authorBtn) {
+        browseState.uid = authorBtn.dataset.authorUid;
+        browseSetSource('user');
+        return;
+      }
       const image = event.target.closest('[data-browse-lightbox]');
       if (image) { openLightbox(image.dataset.browseLightbox); return; }
       const tag = event.target.closest('.browse-tag');
       if (tag) {
         browseState.q = tag.dataset.tag || '';
         browseSetSource('search');
-        const input = $('#browseSearchInput');
-        if (input) input.value = browseState.q;
-        browseFetchFeed(true);
         return;
       }
       const button = event.target.closest('button[data-action]');
@@ -2991,6 +3417,7 @@ async function browsePushAi() {
         const collapsed = text.classList.toggle('is-collapsed');
         text.innerHTML = post ? browseTextHtml(post, collapsed) : text.innerHTML;
         button.textContent = collapsed ? '展开全文' : '收起';
+        button.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
       } else if (action === 'explain') {
         browseExplain(mid);
       } else if (action === 'comments') {
@@ -3014,16 +3441,83 @@ async function browsePushAi() {
   if (readerPush) readerPush.onclick = async function () {
     const text = browseState.reader.text || '';
     if (!text) { toast('还没有可推送的内容', 'warn'); return; }
+    if (browseState.pushBusy) return;
+    browseState.pushBusy = true;
+    readerPush.disabled = true;
     try {
       const data = await browsePostJson('/api/browse/push_tg', {
         account_id: browseState.accountId, title: browseState.reader.mode === 'digest' ? 'AI 微博早报' : 'AI 微博解读', text: text,
       });
       toast(data.message || (data.ok ? '已推送' : '推送失败'), data.ok ? 'good' : 'err');
     } catch (e) { toast(e.message || '推送失败', 'err'); }
+    finally { browseState.pushBusy = false; readerPush.disabled = !browseState.reader.text; }
+  };
+  const readerStop = $('#browseReaderStop');
+  if (readerStop) readerStop.onclick = function () {
+    browseState.readerSeq++;
+    if (browseState.readerAbort) browseState.readerAbort.abort();
+    readerStop.hidden = true;
+    $('#browseReaderBody').classList.remove('streaming');
+    $('#browseReaderBadge').className = 'run-state-badge failed';
+    $('#browseReaderBadge').textContent = '已停止';
   };
   const draft = $('#browseDraftComment');
   if (draft) draft.onclick = browseDraftComment;
 
+  const centerBtn = $('#browseCenterBtn');
+  if (centerBtn) centerBtn.onclick = function () { browseOpenCenter('messages'); };
+  const socialBtn = $('#browseSocialBtn');
+  if (socialBtn) socialBtn.onclick = function () { browseOpenCenter('social'); };
+  const favoritesBtn = $('#browseFavoritesBtn');
+  if (favoritesBtn) favoritesBtn.onclick = function () { browseOpenCenter('favorites'); };
+  const findUserBtn = $('#browseFindUserBtn');
+  if (findUserBtn) findUserBtn.onclick = function () { browseOpenCenter('search'); };
+  const centerClose = $('#browseCenterClose');
+  if (centerClose) centerClose.onclick = function () {
+    browseCenterState.seq++;
+    browseCenterState.profileSeq++;
+    browseCenterState.loading = false;
+    browseCloseModal('browseCenterModal');
+  };
+  const centerMore = $('#browseCenterMore');
+  if (centerMore) centerMore.onclick = function () {
+    if (!browseCenterState.loading) loadBrowseCenterList(false, true);
+  };
+  const centerSearchGo = $('#browseCenterSearchGo');
+  const centerSearchInput = $('#browseCenterSearchInput');
+  function browseCenterDoSearch() {
+    browseCenterState.q = centerSearchInput ? centerSearchInput.value.trim().slice(0, 60) : '';
+    browseCenterState.page = 1;
+    browseCenterState.seen = {};
+    loadBrowseCenterList(true);
+  }
+  if (centerSearchGo) centerSearchGo.onclick = browseCenterDoSearch;
+  if (centerSearchInput) centerSearchInput.onkeydown = function (event) {
+    if (event.key === 'Enter' && !event.isComposing) browseCenterDoSearch();
+  };
+  ['browseCommentsModal','browseArchiveModal','browseReaderModal','browseCenterModal'].forEach(function (id) {
+    const modal = document.getElementById(id);
+    if (!modal) return;
+    modal.addEventListener('click', function (event) {
+      if (event.target !== modal) return;
+      if (id === 'browseReaderModal') browseReaderClose();
+      else if (id === 'browseCenterModal') {
+        browseCenterState.seq++; browseCenterState.profileSeq++; browseCloseModal(id);
+      } else browseCloseModal(id);
+    });
+    modal.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && id === 'browseReaderModal') browseReaderClose();
+      if (event.key !== 'Tab') return;
+      const focusable = Array.from(modal.querySelectorAll(
+        'button:not([disabled]):not([hidden]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]'
+      )).filter(function (el) { return el.offsetParent !== null; });
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    });
+  });
   const historyBtn = $('#browseHistoryBtn');
   if (historyBtn) historyBtn.onclick = function () { browseOpenArchive('history'); };
   const digestsBtn = $('#browseDigestsBtn');

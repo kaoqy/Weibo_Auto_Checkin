@@ -132,6 +132,16 @@ function check(name, cond) {
   check('早报存档入口存在', !!window.document.querySelector('#browseDigestsBtn'));
   check('评论弹窗存在', !!window.document.querySelector('#browseCommentsModal'));
   check('存档弹窗存在', !!window.document.querySelector('#browseArchiveModal'));
+  check('消息中心入口存在', !!window.document.querySelector('#browseCenterBtn'));
+  check('关注粉丝入口存在', !!window.document.querySelector('#browseSocialBtn'));
+  check('我的收藏入口存在', !!window.document.querySelector('#browseFavoritesBtn'));
+  check('找用户入口存在', !!window.document.querySelector('#browseFindUserBtn'));
+  check('中心弹窗存在', !!window.document.querySelector('#browseCenterModal'));
+  check('停止生成按钮存在', !!window.document.querySelector('#browseReaderStop'));
+  check('阅读复制初始禁用', window.document.querySelector('#browseReaderCopy').disabled === true);
+  check('信息源按钮有 pressed 状态', window.document.querySelector('.browse-source.active') !== null);
+  check('刷博竞态序号逻辑已加载', js.includes('feedSeq') && js.includes('readerAbort') && js.includes('browseCenterState.seq'));
+  check('中心分页追加逻辑已加载', js.includes("insertAdjacentHTML('beforeend'"));
 
   console.log('— 账号管理 —');
   const navAccounts = window.document.querySelector('.nav-item[data-view="accounts"]');
@@ -186,9 +196,9 @@ function check(name, cond) {
   check('设置页有保存操作区', !!window.document.querySelector('.settings-save'));
 
   const pageHtml = window.document.documentElement.outerHTML;
-  check('样式缓存版本为 1.4.0', pageHtml.includes('/style.css?v=1.4.0'));
-  check('刷博样式已加载', pageHtml.includes('/browse.css?v=1.4.0'));
-  check('脚本缓存版本为 1.4.0', pageHtml.includes('/app.js?v=1.4.0'));
+  check('样式缓存版本为 1.4.1', pageHtml.includes('/style.css?v=1.4.1'));
+  check('刷博样式已加载', pageHtml.includes('/browse.css?v=1.4.1'));
+  check('脚本缓存版本为 1.4.1', pageHtml.includes('/app.js?v=1.4.1'));
 
   console.log('— 弹窗 —');
   window.document.querySelector('.nav-item[data-view="accounts"]').click();

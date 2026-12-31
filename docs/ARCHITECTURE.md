@@ -65,3 +65,30 @@ SQLite：browse_posts / browse_state / browse_actions / browse_digests
 - AI 精选必须返回 JSON；解析层只接受样本里真实存在的 mid，模型编造的 ID 会被丢弃，解析失败退回本地排序。
 - 评论只生成草稿，不提供发送接口；点赞/收藏可撤销，并按账号 60 次/小时限频、写入 `browse_actions` 审计。
 - 所有刷博接口都要求面板登录；微博登录态失效统一返回 409 + 可读提示，不会把面板会话踢下线。
+
+## v1.4.1 消息中心 / 账号中心
+
+```text
+浏览器「AI 刷微博 → 我的」
+  ├─ 消息中心：@我 / 收到的评论 / 收到的赞 / 私信会话
+  ├─ 关注 / 粉丝、找用户（点击进主页信息流）
+  └─ 我的收藏（点击看评论）
+              │
+              ▼
+FastAPI /api/browse/me|social|messages|favorites（登录 + 按账号隔离）
+              │
+              ▼
+BrowseSession（m.weibo.cn 只读）
+  ├─ /api/config + container 100505{uid}     账号资料
+  ├─ container 231051_-_followers/fans_-_    关注 / 粉丝（命名反直觉，已实测）
+  ├─ container 100103type=3&q=               找用户
+  ├─ /message/mentionsAt|cmt|attitude|msglist 消息中心
+  └─ container 230259{uid}                   我的收藏
+```
+
+### 关键约束
+
+- 全部只读：不发送私信/评论，不标记已读，不写回 Cookie。
+- 空列表的三种表达（`data=false`、`ok=0 暂无数据`、`ok=0 这里还没有内容`）统一归一化为空数组。
+- 数据库线程本地连接按 `DB_PATH` 校验，避免切换数据目录后跨库污染。
+

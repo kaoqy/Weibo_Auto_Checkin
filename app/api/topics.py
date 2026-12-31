@@ -112,27 +112,57 @@ def _download_image(url: str) -> Path | None:
             ext = e
             break
     local_path = IMG_CACHE_DIR / f"{url_hash}{ext}"
-    if local_path.exists() and local_path.stat().st_size > 0:
-        return local_path
     try:
-        from urllib.parse import urlparse
-        host = (urlparse(url).hostname or "").lower().rstrip(".")
+        from urllib.parse import urljoin, urlparse
         allowed = ("sinaimg.cn", "sinaimg.com", "weibo.com", "weibo.cn")
-        if not any(host == domain or host.endswith("." + domain) for domain in allowed):
-            log.warning("拒绝非微博图床地址 %s", host)
+
+        def _host_ok(candidate: str) -> bool:
+            host = (urlparse(candidate).hostname or "").lower().rstrip(".")
+            return any(host == domain or host.endswith("." + domain) for domain in allowed)
+
+        if not _host_ok(url):
+            log.warning("拒绝非微博图床地址")
             return None
-        resp = requests.get(url, timeout=15, headers={
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15",
-            "Referer": "https://m.weibo.cn/",
-        })
+        if local_path.exists() and local_path.stat().st_size > 0:
+            return local_path
+        # 逐跳复检重定向主机，防开放重定向打到内网（SSRF）；流式限量读取
+        current = url
+        resp = None
+        for _ in range(4):
+            resp = requests.get(current, timeout=15, allow_redirects=False, stream=True, headers={
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15",
+                "Referer": "https://m.weibo.cn/",
+            })
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location", "")
+                resp.close()
+                current = urljoin(current, location)
+                if not current.startswith(("http://", "https://")) or not _host_ok(current):
+                    return None
+                continue
+            break
+        if resp is None:
+            return None
         resp.raise_for_status()
         content_type = resp.headers.get("Content-Type", "").split(";")[0].lower()
         if content_type and not content_type.startswith("image/"):
+            resp.close()
             return None
-        content = resp.content
-        if len(content) < 100 or len(content) > 15 * 1024 * 1024:
+        chunks, total = [], 0
+        for chunk in resp.iter_content(65536):
+            total += len(chunk)
+            if total > 15 * 1024 * 1024:
+                resp.close()
+                return None
+            chunks.append(chunk)
+        resp.close()
+        content = b"".join(chunks)
+        if len(content) < 100:
             return None
-        ext = _detect_image_ext(content) or ext
+        detected = _detect_image_ext(content)
+        if not detected:
+            return None  # 非图片字节不伺服
+        ext = detected
         local_path = IMG_CACHE_DIR / f"{url_hash}{ext}"
         local_path.write_bytes(content)
         return local_path
@@ -564,7 +594,7 @@ def proxy_image(url: str, user=Depends(auth.require_admin)):
         ".gif": "image/gif", ".bmp": "image/bmp",
     }
     media_type = content_type_map.get(ext, "application/octet-stream")
-    return FileResponse(local_path, media_type=media_type)
+    return FileResponse(local_path, media_type=media_type, headers={"X-Content-Type-Options": "nosniff"})
 
 
 # ========================= AI 总结 =========================

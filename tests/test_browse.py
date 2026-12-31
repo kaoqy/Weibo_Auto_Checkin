@@ -145,7 +145,7 @@ def test_search_uses_mobile_container(monkeypatch):
     monkeypatch.setattr(session, "_json", fake_json)
     result = session.search("测试关键词", page=2)
     assert captured["url"].endswith("/api/container/getIndex")
-    assert "100103type=1&q=测试关键词" == captured["container"]
+    assert captured["container"].startswith("100103type=1&q=%")  # q 已 URL 编码防注入
     assert result["cursor"] == "3"
     assert len(result["raw"]) == 1
 

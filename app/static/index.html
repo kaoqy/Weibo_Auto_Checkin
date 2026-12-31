@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>微博超话签到管理面板</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/style.css?v=1.4.0&rev=1" />
-  <link rel="stylesheet" href="/enhancements.css?v=1.4.0&rev=1" />
-  <link rel="stylesheet" href="/browse.css?v=1.4.0&rev=1" />
+  <link rel="stylesheet" href="/style.css?v=1.4.1&rev=1" />
+  <link rel="stylesheet" href="/enhancements.css?v=1.4.1&rev=1" />
+  <link rel="stylesheet" href="/browse.css?v=1.4.1&rev=1" />
   <script>!function(){try{const t=localStorage.getItem('wcm-theme')||'system';document.documentElement.dataset.theme=t}catch(e){}}()</script>
 </head>
 <body>
@@ -194,7 +194,7 @@
       </section>
 
 
-      <!-- AI 刷微博（v1.4.0） -->
+      <!-- AI 刷微博（v1.4.1） -->
       <section class="view" id="view-browse" hidden>
         <div class="browse-layout">
           <aside class="browse-side">
@@ -228,13 +228,23 @@
               <button class="btn btn-ghost btn-sm" id="browseHistoryBtn">🕘 浏览历史</button>
               <button class="btn btn-ghost btn-sm" id="browseDigestsBtn">📚 早报存档</button>
             </div>
+
+            <div class="browse-side-block">
+              <span class="browse-label">我的（v1.4.1）</span>
+              <div class="browse-records">
+                <button class="btn btn-ghost btn-sm" id="browseCenterBtn">🔔 消息中心</button>
+                <button class="btn btn-ghost btn-sm" id="browseSocialBtn">👥 关注 / 粉丝</button>
+                <button class="btn btn-ghost btn-sm" id="browseFavoritesBtn">⭐ 我的收藏</button>
+                <button class="btn btn-ghost btn-sm" id="browseFindUserBtn">🔎 找用户</button>
+              </div>
+            </div>
           </aside>
 
           <main class="browse-feed-wrap">
             <div class="browse-feed-head">
               <div>
                 <h2 id="browseFeedTitle">关注</h2>
-                <p class="hint" id="browseFeedMeta">选择账号后开始刷微博</p>
+                <p class="hint" id="browseFeedMeta" aria-live="polite">选择账号后开始刷微博</p>
               </div>
               <div class="browse-feed-actions">
                 <button class="btn btn-primary btn-sm" id="browseAiCurate">✨ AI 精选</button>
@@ -257,7 +267,7 @@
               <span class="hint" id="browseAiModel"></span>
             </div>
             <div class="browse-ai-focus">
-              <input id="browseAiFocus" placeholder="可选：今天想关注什么？" maxlength="120" />
+              <input id="browseAiFocus" placeholder="可选：今天想关注什么？" maxlength="120" autocomplete="off" aria-label="AI 精选关注点" />
             </div>
             <div class="browse-ai-body" id="browseAiBody">
               <div class="ai-placeholder">
@@ -800,14 +810,36 @@
       <div class="modal-foot browse-reader-foot">
         <button class="btn btn-ghost btn-sm" id="browseDraftComment" hidden>💬 AI 评论草稿</button>
         <span class="hint" id="browseReaderHint">内容由 AI 生成，请自行核对</span>
-        <button class="btn btn-ghost btn-sm" id="browseReaderCopy">复制</button>
-        <button class="btn btn-ghost btn-sm" id="browseReaderPush">推送 TG</button>
+        <button class="btn btn-ghost btn-sm" id="browseReaderStop" hidden>停止生成</button>
+        <button class="btn btn-ghost btn-sm" id="browseReaderCopy" disabled>复制</button>
+        <button class="btn btn-ghost btn-sm" id="browseReaderPush" disabled>推送 TG</button>
         <button class="btn btn-primary btn-sm" id="browseReaderDone">完成</button>
       </div>
     </div>
   </div>
 
+  <!-- 弹窗：消息中心 / 关注粉丝 / 我的收藏（v1.4.1） -->
+  <div class="modal-mask" id="browseCenterModal" hidden role="dialog" aria-modal="true" aria-labelledby="browseCenterTitle">
+    <div class="modal modal-browse-center">
+      <div class="modal-head">
+        <div class="browse-reader-head"><span class="run-eyebrow">账号中心</span><h2 id="browseCenterTitle">消息中心</h2></div>
+        <button class="modal-close" id="browseCenterClose" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="browse-center-profile" id="browseCenterProfile"></div>
+        <div class="browse-center-tabs" id="browseCenterTabs"></div>
+        <div class="browse-center-search" id="browseCenterSearch" hidden>
+          <input id="browseCenterSearchInput" placeholder="输入昵称关键词，回车找用户" maxlength="60" autocomplete="off" aria-label="找用户关键词" enterkeyhint="search" />
+          <button class="btn btn-primary btn-sm" id="browseCenterSearchGo">搜索</button>
+        </div>
+        <div class="browse-center-meta" id="browseCenterMeta"></div>
+        <div class="browse-center-list" id="browseCenterList"></div>
+        <div class="browse-more"><button class="btn btn-ghost btn-sm" id="browseCenterMore" hidden>加载更多</button></div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
-  <script src="/app.js?v=1.4.0&rev=1"></script>
+  <script src="/app.js?v=1.4.1&rev=1"></script>
 </body>
 </html>

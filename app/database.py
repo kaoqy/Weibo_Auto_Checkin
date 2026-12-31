@@ -20,15 +20,29 @@ _local = threading.local()
 
 
 def _get_conn() -> sqlite3.Connection:
-    """获取当前线程的数据库连接（线程本地）。"""
+    """获取当前线程的数据库连接（线程本地）。
+
+    v1.4.1：连接按 DB_PATH 校验。旧实现只看线程本地缓存，DB_PATH 变更
+    （测试隔离、切换数据目录）后其它线程仍握着旧库连接，会出现会话/
+    账号查不到（401）这类跨库污染。
+    """
     conn = getattr(_local, "conn", None)
+    if conn is not None and getattr(_local, "conn_path", None) != str(DB_PATH):
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = None
+        _local.conn = None
     if conn is None:
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(DB_PATH, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         _local.conn = conn
+        _local.conn_path = str(DB_PATH)
     return conn
 
 
@@ -564,8 +578,14 @@ def update_account(account_id: int, data: dict) -> bool:
 
 def delete_account(account_id: int) -> bool:
     conn = _get_conn()
-    cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-    conn.commit()
+    with conn:
+        # v1.4.1：删号同事务清理刷博数据，避免历史/早报孤儿留存
+        for table in ("browse_posts", "browse_digests", "browse_actions", "browse_state"):
+            try:
+                conn.execute(f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
+            except Exception:
+                pass
+        cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
     return cur.rowcount > 0
 
 
@@ -1225,39 +1245,54 @@ def delete_topic_posts_cache(topic_id: str) -> None:
 def save_browse_posts(account_id: int, source: str, posts: list[dict]) -> list[str]:
     """保存浏览到的帖子，返回本次「首次见到」的 mid 列表。
 
-    已存在的帖子只刷新 payload 与来源，保留 first_seen，用于判断新内容。
+    v1.4.1 优化：并发同帖用 ON CONFLICT 原子 upsert（不再主键冲突 500）；
+    合并 payload 时保留更长正文与本地互动 flag，避免列表截断覆盖详情长文。
     """
     if not posts:
         return []
     conn = _get_conn()
     now = _now()
     mids = [str(p.get("mid")) for p in posts if p.get("mid")]
-    existing = set()
+    existing_payloads: dict[str, dict] = {}
     if mids:
         placeholders = ",".join("?" for _ in mids)
         rows = conn.execute(
-            f"SELECT mid FROM browse_posts WHERE account_id = ? AND mid IN ({placeholders})",
+            f"SELECT mid, payload FROM browse_posts WHERE account_id = ? AND mid IN ({placeholders})",
             (account_id, *mids),
         ).fetchall()
-        existing = {row["mid"] for row in rows}
-    new_mids = [mid for mid in mids if mid not in existing]
+        for row in rows:
+            try:
+                existing_payloads[row["mid"]] = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError):
+                existing_payloads[row["mid"]] = {}
+    new_mids = [mid for mid in mids if mid not in existing_payloads]
     with conn:
         for post in posts:
             mid = str(post.get("mid") or "")
             if not mid:
                 continue
-            payload = json.dumps(post, ensure_ascii=False)
-            if mid in existing:
-                conn.execute(
-                    "UPDATE browse_posts SET payload = ?, source = ? WHERE account_id = ? AND mid = ?",
-                    (payload, source, account_id, mid),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO browse_posts (account_id, mid, source, payload, first_seen, seen_at)"
-                    " VALUES (?, ?, ?, ?, ?, '')",
-                    (account_id, mid, source, payload, now),
-                )
+            merged = dict(post)
+            old = existing_payloads.get(mid) or {}
+            if len(str(old.get("text") or "")) > len(str(merged.get("text") or "")):
+                merged["text"] = old["text"]
+                merged["is_long"] = old.get("is_long", merged.get("is_long"))
+            for flag in ("liked", "favorited"):
+                if old.get(flag):
+                    merged[flag] = True
+            payload = json.dumps(merged, ensure_ascii=False)
+            conn.execute(
+                "INSERT INTO browse_posts (account_id, mid, source, payload, first_seen, seen_at)"
+                " VALUES (?, ?, ?, ?, ?, '')"
+                " ON CONFLICT(account_id, mid) DO UPDATE SET payload = excluded.payload,"
+                " source = CASE WHEN browse_posts.source = 'detail' THEN browse_posts.source ELSE excluded.source END",
+                (account_id, mid, source, payload, now),
+            )
+        # 保留策略：每账号最多 3000 条，超出删最旧（防无限膨胀）
+        conn.execute(
+            "DELETE FROM browse_posts WHERE account_id = ? AND mid IN"
+            " (SELECT mid FROM browse_posts WHERE account_id = ? ORDER BY first_seen DESC LIMIT -1 OFFSET 3000)",
+            (account_id, account_id),
+        )
     return new_mids
 
 
