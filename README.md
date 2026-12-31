@@ -123,6 +123,8 @@ sudo bash install.sh update
 
 数据持久化在 `data/` 卷里，更新不会丢账号/日志/配置；镜像若拉不下来会自动回退到国内 mirror。
 
+> 更新时脚本会先解析最新 Release tag 并固定拉取 `kaoqy666/weibo-checkin:<tag>`（而非 `latest`），避免国内 registry mirror 缓存旧的 `latest` 导致更新后仍是旧版本；`compose.prod.yml` 的 `image` 行也会同步更新。若更新后版本与目标不一致，脚本会明确警告并给出手动固定版本的命令。
+
 ## 🐳 手动 Docker（不用脚本）
 
 ```bash

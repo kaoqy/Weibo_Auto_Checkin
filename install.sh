@@ -13,7 +13,9 @@
 #   bash install.sh mirror         # 仅重写 Docker 国内镜像源配置（已安装 Docker 时也可单独跑）
 #
 # 环境变量：
-#   WCM_IMAGE         镜像名（默认 kaoqy666/weibo-checkin:latest）
+#   WCM_IMAGE         镜像名（默认自动解析最新 Release tag 并固定
+#                     kaoqy666/weibo-checkin:<tag>，绕开 mirror 对 latest 的缓存；
+#                     显式设置时完全尊重，不再解析）
 #   WCM_PORT          端口（默认 8000，可用作参数代替）
 #   WCM_DATA          数据目录（默认 <脚本目录>/data）
 #   WCM_SKIP_MIRROR=1   跳过自动写入 Docker 国内镜像源
@@ -41,6 +43,8 @@ fi
 COMMAND="$CMD"
 
 IMAGE="${WCM_IMAGE:-kaoqy666/weibo-checkin:latest}"
+TARGET_TAG=""   # 默认模式下解析到的最新 Release tag（如 v1.4.1）
+IMAGE_SYNC=0    # 1 = ensure_compose 把 compose 里的 image 行同步为 $IMAGE
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 DATA_DIR="${WCM_DATA:-$BASE_DIR/data}"
 COMPOSE_FILE="$BASE_DIR/compose.prod.yml"
@@ -225,8 +229,56 @@ do_mirror() {
 #  容器编排
 # ============================================================
 
+# 解析最新 Release tag 并把 IMAGE 固定到该版本 tag。
+# 原因：国内 registry-mirrors 会缓存 latest 的旧 manifest，docker pull latest
+# 显示成功但拉到的仍是旧镜像；版本 tag 不可变，不受缓存影响。
+# 用户显式设置 WCM_IMAGE 时完全尊重，不解析。
+resolve_image() {
+  IMAGE_SYNC=1
+  if [ -n "${WCM_IMAGE:-}" ]; then
+    log "使用指定镜像: $IMAGE"
+    return 0
+  fi
+  local tag=""
+  # 1) GitHub API 最新 Release（curl+sed 解析，不依赖 jq）
+  tag="$(curl -fsS --max-time 10 \
+      "https://api.github.com/repos/kaoqy/Weibo_Auto_Checkin/releases/latest" 2>/dev/null \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)"
+  # 2) 回退：Docker Hub tags API，取最高的 vX.Y.Z
+  if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    tag="$(curl -fsS --max-time 10 \
+        "https://hub.docker.com/v2/repositories/kaoqy666/weibo-checkin/tags?page_size=25" 2>/dev/null \
+      | grep -oE '"name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+"' \
+      | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1 || true)"
+  fi
+  if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    TARGET_TAG="$tag"
+    IMAGE="kaoqy666/weibo-checkin:${tag}"
+    log "最新版本: $tag，固定镜像: $IMAGE"
+  else
+    warn "无法解析最新 Release tag（GitHub/Docker Hub 均不可达），回退拉取 latest（可能受 mirror 缓存影响）"
+  fi
+}
+
 ensure_compose() {
   mkdir -p "$DATA_DIR"
+  if [ -f "$COMPOSE_FILE" ] && [ "$IMAGE_SYNC" = "1" ]; then
+    # 同步 image 行到当前 IMAGE（保留用户其他改动，只改 image 行）。
+    # 旧版脚本只在文件不存在时生成，旧 image 永不更新，是更新不到新版的原因之一。
+    if grep -qE '^[[:space:]]*image:' "$COMPOSE_FILE"; then
+      local tmp
+      tmp="$(mktemp)"
+      awk -v img="$IMAGE" '
+        /^[[:space:]]*image:/ && !done {
+          match($0, /^[[:space:]]*/)
+          print substr($0, 1, RLENGTH) "image: " img
+          done = 1
+          next
+        }
+        { print }
+      ' "$COMPOSE_FILE" > "$tmp" && mv "$tmp" "$COMPOSE_FILE"
+    fi
+  fi
   if [ ! -f "$COMPOSE_FILE" ]; then
     log "生成 compose.prod.yml..."
     cat > "$COMPOSE_FILE" <<YAML
@@ -312,6 +364,7 @@ wait_health() {
 }
 
 do_install() {
+  resolve_image
   log "微博签到管理面板 · 一键部署"
   log "  端口: $PORT | 数据目录: $DATA_DIR | 镜像: $IMAGE"
   ensure_docker
@@ -338,6 +391,7 @@ do_install() {
 }
 
 do_update() {
+  resolve_image
   log "更新微博签到面板 → $IMAGE"
   command -v docker >/dev/null 2>&1 || err "未安装 Docker，请先运行 bash install.sh"
   configure_docker_mirrors
@@ -357,7 +411,13 @@ do_update() {
   NEW_VER="$(docker exec weibo-checkin sh -c 'echo ok' >/dev/null 2>&1 && \
     curl -sf "http://127.0.0.1:${PORT}/api/health" 2>/dev/null | \
     sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
-  ok "更新完成！当前版本: v${NEW_VER:-?}"
+  if [ -n "$TARGET_TAG" ] && [ "v${NEW_VER:-}" != "$TARGET_TAG" ]; then
+    warn "更新后版本 v${NEW_VER:-?} 与目标 $TARGET_TAG 不一致，镜像可能仍被 registry mirror 缓存为旧版。"
+    warn "请手动固定版本重试：WCM_IMAGE=kaoqy666/weibo-checkin:${TARGET_TAG} bash install.sh update"
+    warn "若仍不一致，检查 /etc/docker/daemon.json 的 registry-mirrors 或稍后重试。"
+  else
+    ok "更新完成！当前版本: v${NEW_VER:-?}"
+  fi
   ok "管理面板: http://<服务器IP>:${PORT}"
 }
 
@@ -372,9 +432,11 @@ do_status() {
 case "$COMMAND" in
   install)      do_install ;;
   update)       do_update ;;
-  start)        ensure_compose; docker compose -f "$COMPOSE_FILE" up -d; ok "已启动" ;;
+  # start/stop/restart 不解析新版本：默认保留 compose 里已固定的 tag，
+  # 仅用户显式设置 WCM_IMAGE 时才同步 image 行，避免擅自升/降级。
+  start)        [ -n "${WCM_IMAGE:-}" ] && IMAGE_SYNC=1; ensure_compose; docker compose -f "$COMPOSE_FILE" up -d; ok "已启动" ;;
   stop)         ensure_compose; docker compose -f "$COMPOSE_FILE" stop; ok "已停止" ;;
-  restart)      ensure_compose; docker compose -f "$COMPOSE_FILE" restart; wait_health ;;
+  restart)      [ -n "${WCM_IMAGE:-}" ] && IMAGE_SYNC=1; ensure_compose; docker compose -f "$COMPOSE_FILE" restart; wait_health ;;
   status)       do_status ;;
   logs)         docker logs --tail 50 -f weibo-checkin ;;
   mirror)       do_mirror ;;
