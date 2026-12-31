@@ -146,15 +146,122 @@ def format_http_error(response, api_key: str = "", url: str = "") -> str:
     return message
 
 
-def extract_content(payload: dict) -> str:
+_THINK_OPEN = re.compile(r"<think(?:ing)?\s*>", re.IGNORECASE)
+_THINK_CLOSE = re.compile(r"</think(?:ing)?\s*>", re.IGNORECASE)
+
+
+def split_think(text: str) -> tuple[str, str]:
+    """把正文里内嵌的 <think>…</think> 拆出来，返回 (思考, 正文)。"""
+    reasoning: list[str] = []
+    body: list[str] = []
+    rest = str(text or "")
+    while rest:
+        open_match = _THINK_OPEN.search(rest)
+        if not open_match:
+            body.append(rest)
+            break
+        body.append(rest[: open_match.start()])
+        rest = rest[open_match.end():]
+        close_match = _THINK_CLOSE.search(rest)
+        if not close_match:  # 未闭合：剩余全是思考
+            reasoning.append(rest)
+            break
+        reasoning.append(rest[: close_match.start()])
+        rest = rest[close_match.end():]
+    return "".join(reasoning), "".join(body)
+
+
+def _part_text(value) -> str:
+    if isinstance(value, list):
+        return "".join(
+            str(part.get("text") or part.get("thinking") or part.get("reasoning") or "")
+            if isinstance(part, dict) else str(part)
+            for part in value
+        )
+    return str(value or "")
+
+
+def extract_parts(payload: dict, split_inline: bool = True) -> dict:
+    """分离正文与思考过程。
+
+    推理模型把思考放在 delta/message 的 reasoning_content（或 reasoning/
+    thinking）字段，或以 <think> 标签内嵌在 content 里。旧实现把
+    reasoning_content 直接当正文，导致思考内容和答案混在一起无法折叠。
+    """
     choices = payload.get("choices") or []
     if not choices:
-        return str(payload.get("output_text") or "")
-    message = choices[0].get("message") or choices[0].get("delta") or {}
-    content = message.get("content") or message.get("reasoning_content") or choices[0].get("text") or ""
+        reasoning, text = split_think(str(payload.get("output_text") or ""))
+        return {"text": text, "reasoning": reasoning}
+    choice = choices[0] or {}
+    message = choice.get("message") or choice.get("delta") or {}
+    reasoning = ""
+    for field in ("reasoning_content", "reasoning", "thinking"):
+        if message.get(field):
+            reasoning = _part_text(message[field])
+            break
+    content = message.get("content")
     if isinstance(content, list):
-        return "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in content)
-    return str(content)
+        text_parts, think_parts = [], []
+        for part in content:
+            if isinstance(part, dict) and str(part.get("type") or "").lower() in ("thinking", "reasoning"):
+                think_parts.append(str(part.get("thinking") or part.get("text") or ""))
+            elif isinstance(part, dict):
+                text_parts.append(str(part.get("text") or ""))
+            else:
+                text_parts.append(str(part))
+        content = "".join(text_parts)
+        reasoning += "".join(think_parts)
+    if not content:
+        content = choice.get("text") or ""
+    if not split_inline:  # 流式：内嵌标签交给 _ThinkSplitter 跨 chunk 处理
+        return {"text": str(content or ""), "reasoning": reasoning}
+    inline_reasoning, text = split_think(str(content or ""))
+    return {"text": text, "reasoning": reasoning + inline_reasoning}
+
+
+def extract_content(payload: dict) -> str:
+    """只取正文（思考过程不混入）；思考见 extract_parts。"""
+    return extract_parts(payload)["text"]
+
+
+class _ThinkSplitter:
+    """流式拆分内嵌 <think> 标签，标签被 chunk 切开时暂存尾部。"""
+
+    _TAGS = ("<think>", "<thinking>", "</think>", "</thinking>")
+
+    def __init__(self):
+        self.in_think = False
+        self.pending = ""
+
+    def _hold_tail(self, text: str) -> tuple[str, str]:
+        # 尾部可能是被切开的标签前缀，先扣下等下一 chunk 拼接确认
+        lowered = text.lower()
+        for size in range(min(len(text), 11), 0, -1):
+            tail = lowered[-size:]
+            if any(tag.startswith(tail) and tail != tag for tag in self._TAGS):
+                return text[:-size], text[-size:]
+        return text, ""
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        text, self.pending = self._hold_tail(self.pending + chunk)
+        out: list[tuple[str, str]] = []
+        while text:
+            match = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(text)
+            if not match:
+                out.append(("reasoning" if self.in_think else "text", text))
+                break
+            if match.start():
+                out.append(("reasoning" if self.in_think else "text", text[: match.start()]))
+            self.in_think = not self.in_think
+            text = text[match.end():]
+        return [(kind, value) for kind, value in out if value]
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self.pending:
+            return []
+        kind = "reasoning" if self.in_think else "text"
+        pending, self.pending = self.pending, ""
+        return [(kind, pending)]
 
 
 def iter_sse_data(response) -> Iterator[str]:
@@ -216,11 +323,14 @@ def stream_events(response) -> Iterator[dict]:
     try:
         if "application/json" in content_type:
             payload = response.json()
-            text = extract_content(payload)
-            if text:
-                yield {"text": text}
+            parts = extract_parts(payload)
+            if parts["reasoning"]:
+                yield {"reasoning": parts["reasoning"]}
+            if parts["text"]:
+                yield {"text": parts["text"]}
             yield {"finish": True, "model": payload.get("model", "")}
             return
+        splitter = _ThinkSplitter()
         data_iter = iter_sse_data(response)
         for data in data_iter:
             if data.strip() == "[DONE]":
@@ -231,14 +341,22 @@ def stream_events(response) -> Iterator[dict]:
                 log.warning("忽略无法解析的 AI SSE 数据：%.200s", data)
                 continue
             if payload.get("error"):
+                for kind, value in splitter.flush():
+                    yield {kind: value}
                 yield {"error": str(payload["error"].get("message") if isinstance(payload["error"], dict) else payload["error"])}
                 return
-            text = extract_content(payload)
-            if text:
-                yield {"text": text}
+            parts = extract_parts(payload, split_inline=False)
+            if parts["reasoning"]:
+                yield {"reasoning": parts["reasoning"]}
+            for kind, value in splitter.feed(parts["text"]):
+                yield {kind: value}
             choices = payload.get("choices") or []
             if choices and choices[0].get("finish_reason"):
+                for kind, value in splitter.flush():
+                    yield {kind: value}
                 yield {"finish": True, "model": payload.get("model", ""), "usage": payload.get("usage")}
+        for kind, value in splitter.flush():
+            yield {kind: value}
         yield {"finish": True}
     except (requests.RequestException, ValueError) as exc:
         yield {"error": f"读取 AI 响应失败：{exc}"}
@@ -283,21 +401,30 @@ def summarize(text: str, topic_name: str, prompt: str, base_url: str,
         if stream:
             def generate():
                 emitted_text = False
+                emitted_reasoning = False
                 emitted_error = False
                 for event in stream_events(response):
                     emitted_text = emitted_text or bool(event.get("text"))
+                    emitted_reasoning = emitted_reasoning or bool(event.get("reasoning"))
                     emitted_error = emitted_error or bool(event.get("error"))
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 if not emitted_text and not emitted_error:
                     log.warning("AI 流式响应没有正文 topic=%s model=%s", topic_name, model)
-                    yield f"data: {json.dumps({'error': 'AI 服务没有返回正文，请稍后重试'}, ensure_ascii=False)}\n\n"
+                    message = ("AI 只返回了思考过程，没有正文，请稍后重试或换模型"
+                               if emitted_reasoning else "AI 服务没有返回正文，请稍后重试")
+                    yield f"data: {json.dumps({'error': message}, ensure_ascii=False)}\n\n"
             return StreamingResponse(generate(), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
         result = response.json()
-        summary = extract_content(result).strip()
+        parts = extract_parts(result)
+        summary = parts["text"].strip()
+        reasoning = parts["reasoning"].strip()
         if not summary:
-            return {"ok": False, "summary": "", "error": "AI 服务未返回有效内容，请稍后重试"}
-        return {"ok": True, "summary": summary, "model": result.get("model", model), "qa_mode": bool(question)}
+            error = ("AI 只返回了思考过程，没有正文，请稍后重试或换模型"
+                     if reasoning else "AI 服务未返回有效内容，请稍后重试")
+            return {"ok": False, "summary": "", "reasoning": reasoning, "error": error}
+        return {"ok": True, "summary": summary, "reasoning": reasoning,
+                "model": result.get("model", model), "qa_mode": bool(question)}
     except requests.Timeout:
         return {"ok": False, "summary": "", "error": "AI 请求超时，请稍后重试"}
     except requests.HTTPError as exc:

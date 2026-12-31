@@ -1,6 +1,6 @@
 import json
 
-from app.ai_service import extract_content, iter_sse_data, stream_events, summarize
+from app.ai_service import extract_content, extract_parts, iter_sse_data, split_think, stream_events, summarize
 
 
 class FakeResponse:
@@ -38,9 +38,46 @@ def test_stream_json_fallback_returns_visible_text():
     assert response.closed
 
 
-def test_stream_supports_content_parts_and_reasoning_fallback():
+def test_stream_supports_content_parts_and_reasoning_separated():
     assert extract_content({"choices": [{"delta": {"content": [{"text": "甲"}, {"text": "乙"}]}}]}) == "甲乙"
-    assert extract_content({"choices": [{"delta": {"reasoning_content": "思考"}}]}) == "思考"
+    # 思考过程与正文分离，正文不再混入 reasoning（前端才能折叠）
+    parts = extract_parts({"choices": [{"delta": {"reasoning_content": "思考", "content": "正文"}}]})
+    assert parts == {"text": "正文", "reasoning": "思考"}
+    assert extract_content({"choices": [{"delta": {"reasoning_content": "思考"}}]}) == ""
+    assert extract_parts({"choices": [{"message": {"content": "<think>想</think>答"}}]}) == {
+        "text": "答", "reasoning": "想"}
+    assert split_think("前<thinking>想</thinking>后") == ("想", "前后")
+
+
+def _sse_response(deltas):
+    chunks = []
+    for delta in deltas:
+        payload = {"choices": [{"delta": delta}]}
+        chunks.append(("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode())
+    chunks.append(b"data: [DONE]\n\n")
+    return FakeResponse(chunks)
+
+
+def test_stream_events_reasoning_channel_and_inline_think_across_chunks():
+    events = list(stream_events(_sse_response([
+        {"reasoning_content": "先想"},
+        {"content": "<thi"},
+        {"content": "nk>内嵌思考</think>正文"},
+    ])))
+    assert {"reasoning": "先想"} in events
+    assert {"reasoning": "内嵌思考"} in events
+    assert {"text": "正文"} in events
+    assert not any("思考" in str(e.get("text", "")) for e in events)
+
+
+def test_summarize_only_reasoning_reports_no_body(monkeypatch):
+    response = FakeResponse([], "application/json",
+                            {"model": "m", "choices": [{"message": {"reasoning_content": "只有思考"}}]})
+    monkeypatch.setattr("app.ai_service.post_completion", lambda *args: response)
+    result = summarize("帖子", "超话", "总结", "https://ai.example/v1", "key", "m")
+    assert result["ok"] is False
+    assert result["reasoning"] == "只有思考"
+    assert "思考过程" in result["error"]
 
 
 def test_summarize_stream_emits_json_fallback_as_sse(monkeypatch):

@@ -1817,6 +1817,51 @@ document.addEventListener('keydown', function(e) {
 
 // TG 推送按钮事件已在 openTopicDetail 内绑定
 
+
+// AI 思考过程折叠块：思考中展开流式显示，完成后自动折叠为一条；
+// 用户手动展开/收起后不再被程序强制改变；中断/出错同样收尾。
+function createReasoningBlock(initialText) {
+  const details = document.createElement('details');
+  details.className = 'ai-reasoning is-thinking';
+  details.open = true;
+  const summary = document.createElement('summary');
+  summary.textContent = '💭 思考中…';
+  const bodyEl = document.createElement('div');
+  bodyEl.className = 'ai-reasoning-body';
+  details.append(summary, bodyEl);
+  let text = '';
+  let manual = false;
+  let programmatic = false;
+  details.addEventListener('toggle', () => { if (!programmatic) manual = true; });
+  function setOpen(value) {
+    programmatic = true;
+    details.open = value;
+    // toggle 事件异步触发，下一帧再解除标记
+    requestAnimationFrame(() => { programmatic = false; });
+  }
+  const block = {
+    el: details,
+    get text() { return text; },
+    append(chunk) {
+      if (!chunk) return;
+      text += chunk;
+      bodyEl.textContent = text;
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    },
+    finish(state) {  // state: 'done' | 'error' | 'abort'
+      if (block._finished) return;
+      block._finished = true;
+      details.classList.remove('is-thinking');
+      const label = state === 'done' ? '思考过程'
+        : state === 'abort' ? '思考过程（已中断）' : '思考过程（出错）';
+      summary.textContent = '💭 ' + label + ' · ' + text.length + ' 字';
+      if (!manual) setOpen(false);
+    },
+  };
+  if (initialText) { block.append(initialText); block.finish('done'); }
+  return block;
+}
+
 // AI 总结：统一消费后端事件，JSON 降级也必须显示正文。
 let latestSummary = '';
 let analysisController = null;
@@ -1862,28 +1907,54 @@ async function generateSummary() {
       latestSummary=result.summary||'';
       if(result.stats) showAnalysisStats(result.stats);
       if(!latestSummary) throw new Error('AI 没有返回正文，请重试');
-      $('#aiSummaryContent').innerHTML='<div class="ai-summary-text">'+formatAiSummary(latestSummary)+'</div>';
+      const doneDiv=document.createElement('div'); doneDiv.className='ai-summary-text';
+      doneDiv.innerHTML=formatAiSummary(latestSummary);
+      const nodes=result.reasoning ? [createReasoningBlock(result.reasoning).el, doneDiv] : [doneDiv];
+      $('#aiSummaryContent').replaceChildren(...nodes);
     } else {
       const summaryDiv=document.createElement('div'); summaryDiv.className='ai-summary-text streaming';
       $('#aiSummaryContent').replaceChildren(summaryDiv);
       let error='';
-      await consumeEventStream(resp,event=>{
-        if(event.stats) showAnalysisStats(event.stats);
-        if(event.text) {
-          latestSummary+=event.text;
-          summaryDiv.innerHTML=formatAiSummary(latestSummary);
-          $('#analysisStatus').textContent=`AI 正在输出 · ${latestSummary.length} 字`;
-        }
-        if(event.error) error=event.error;
-      });
+      let reasoningBlock=null;
+      try {
+        await consumeEventStream(resp,event=>{
+          if(event.stats) showAnalysisStats(event.stats);
+          if(event.reasoning) {
+            if(!reasoningBlock) {
+              reasoningBlock=createReasoningBlock();
+              summaryDiv.before(reasoningBlock.el);
+            }
+            reasoningBlock.append(event.reasoning);
+            $('#analysisStatus').textContent=`AI 思考中 · ${reasoningBlock.text.length} 字`;
+          }
+          if(event.text) {
+            latestSummary+=event.text;
+            summaryDiv.innerHTML=formatAiSummary(latestSummary);
+            $('#analysisStatus').textContent=`AI 正在输出 · ${latestSummary.length} 字`;
+          }
+          if(event.error) error=event.error;
+        });
+      } catch(streamErr) {
+        if(reasoningBlock) reasoningBlock.finish(streamErr.name==='AbortError' ? 'abort' : 'error');
+        throw streamErr;
+      } finally {
+        if(reasoningBlock) reasoningBlock.finish(error ? 'error' : 'done');
+        summaryDiv.classList.remove('streaming');
+      }
       if(error) throw new Error(error);
       if(!latestSummary.trim()) throw new Error('AI 服务没有返回正文，请重试或切换非流式兼容接口');
-      summaryDiv.classList.remove('streaming');
     }
     $('#analysisStatus').textContent='总结完成 · 样本与正文已更新';
     $('#btn-copy-summary').disabled=false;
   } catch(e) {
     if(e.name==='AbortError') $('#analysisStatus').textContent='已取消本次分析';
+    else if(latestSummary.trim() || $('#aiSummaryContent').querySelector('.ai-reasoning')) {
+      const errDiv=document.createElement('div'); errDiv.className='ai-summary-error';
+      errDiv.textContent=e.message||'生成失败';
+      $('#aiSummaryContent').appendChild(errDiv);
+      $('#analysisStatus').textContent='生成中断，已保留已生成部分';
+      $('#btn-retry-summary').disabled=false;
+    }
     else analysisError(e.message||'生成失败');
   } finally {
     analysisController=null; button.disabled=false; button.textContent='✨ 生成总结';
@@ -3040,6 +3111,13 @@ async function browseStreamInto(path, payload, mode, mid) {
   const stopBtn = $('#browseReaderStop');
   if (stopBtn) stopBtn.hidden = false;
   let text = '';
+  let reasoningBlock = null;
+  const contentDiv = document.createElement('div');
+  contentDiv.className = 'browse-reader-content';
+  let mounted = false;
+  const ensureMounted = function () {
+    if (!mounted) { mounted = true; body.replaceChildren(contentDiv); }
+  };
   try {
     const response = await fetch(path, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -3056,13 +3134,24 @@ async function browseStreamInto(path, payload, mode, mid) {
     let error = '';
     await consumeEventStream(response, function (event) {
       if (seq !== browseState.readerSeq) return;
+      if (event.reasoning) {
+        ensureMounted();
+        if (!reasoningBlock) {
+          reasoningBlock = createReasoningBlock();
+          contentDiv.before(reasoningBlock.el);
+        }
+        reasoningBlock.append(event.reasoning);
+        body.scrollTop = body.scrollHeight;
+      }
       if (event.text) {
+        ensureMounted();
         text += event.text;
-        body.innerHTML = formatAiSummary(text);
+        contentDiv.innerHTML = formatAiSummary(text);
         body.scrollTop = body.scrollHeight;
       }
       if (event.error) error = event.error;
     });
+    if (reasoningBlock) reasoningBlock.finish(error ? 'error' : 'done');
     if (seq !== browseState.readerSeq) return text;
     if (error && !text.trim()) throw new Error(error);
     if (!text.trim()) throw new Error('AI 没有返回正文，请重试');
@@ -3076,9 +3165,14 @@ async function browseStreamInto(path, payload, mode, mid) {
     if (pushBtn) pushBtn.disabled = false;
     return text;
   } catch (e) {
+    if (reasoningBlock) reasoningBlock.finish(browseIsAbort(e) ? 'abort' : 'error');
     if (seq !== browseState.readerSeq || browseIsAbort(e)) return text;
-    body.innerHTML = (text.trim() ? formatAiSummary(text) : '') +
-      '<div class="ai-summary-error">' + browseEscape(e.message || '生成失败') + '，可关闭后重试</div>';
+    ensureMounted();
+    if (text.trim()) contentDiv.innerHTML = formatAiSummary(text);
+    const errDiv = document.createElement('div');
+    errDiv.className = 'ai-summary-error';
+    errDiv.textContent = (e.message || '生成失败') + '，可关闭后重试';
+    body.appendChild(errDiv);
     if (text.trim()) {
       browseState.reader.text = text;
       const copyBtn = $('#browseReaderCopy');
@@ -3141,7 +3235,11 @@ async function browseDraftComment() {
     if (existing) existing.remove();
     const draft = document.createElement('div');
     draft.className = 'browse-draft';
-    draft.innerHTML = '<p><b>AI 评论草稿</b>（' + browseEscape(data.tone || '自然') + ' · 风险 ' + browseEscape(data.risk || 'medium') + '）</p>' +
+    draft.innerHTML = (data.reasoning
+        ? '<details class="ai-reasoning"><summary>💭 思考过程 · ' + String(data.reasoning).length +
+          ' 字</summary><div class="ai-reasoning-body">' + browseEscape(data.reasoning) + '</div></details>'
+        : '') +
+      '<p><b>AI 评论草稿</b>（' + browseEscape(data.tone || '自然') + ' · 风险 ' + browseEscape(data.risk || 'medium') + '）</p>' +
       '<textarea id="browseDraftText">' + browseEscape(data.comment) + '</textarea>' +
       '<p class="hint">评论不会自动发送。复制后到微博手动发布，或按自己的语气改一改。</p>' +
       '<div class="form-actions"><button class="btn btn-ghost btn-sm" id="browseDraftCopy">复制草稿</button></div>';
@@ -3220,6 +3318,10 @@ function renderBrowseCurate(data) {
   const fallback = !!data.fallback;
   $('#browseAiModel').textContent = fallback ? '本地热度排序' : (data.model ? ('模型 ' + data.model) : '');
   let html = '';
+  if (data.reasoning) {
+    html += '<details class="ai-reasoning"><summary>💭 思考过程 · ' + String(data.reasoning).length +
+      ' 字</summary><div class="ai-reasoning-body">' + browseEscape(data.reasoning) + '</div></details>';
+  }
   if (data.overview) html += '<div class="browse-overview">' + browseEscape(data.overview) + '</div>';
   if (data.fallback_reason) html += '<div class="browse-fallback">' + browseEscape(data.fallback_reason) + '</div>';
   if (themes.length) {

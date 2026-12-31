@@ -411,6 +411,7 @@ def ai_curate(data: CurateIn, user=Depends(auth.require_admin)):
     context, ctx_meta = browse_ai.feed_context(posts, limit=30)
     base, key, model = _ai_conf()
     fallback_reason = ""
+    result_reasoning = ""
     result = None
     if base and key:
         system = browse_ai.CURATE_SYSTEM
@@ -427,6 +428,8 @@ def ai_curate(data: CurateIn, user=Depends(auth.require_admin)):
                 fallback_reason = "AI 输出无法解析为结构化结果，已退回本地排序"
         elif isinstance(response, dict):
             fallback_reason = response.get("error") or "AI 调用失败，已退回本地排序"
+        if isinstance(response, dict) and response.get("reasoning"):
+            result_reasoning = str(response["reasoning"])
     else:
         fallback_reason = "未配置 AI 接口，当前为本地排序"
 
@@ -453,6 +456,7 @@ def ai_curate(data: CurateIn, user=Depends(auth.require_admin)):
         "skip": result.get("skip", []),
         "fallback": result.get("fallback", False),
         "fallback_reason": result.get("fallback_reason", ""),
+        "reasoning": result_reasoning,
         "model": model,
         "sample": ctx_meta.get("sample", 0),
         "total": meta.get("total", 0),
@@ -519,7 +523,8 @@ def ai_comment(data: CommentIn, user=Depends(auth.require_admin)):
         error = response.get("error") if isinstance(response, dict) else "AI 返回异常"
         return {"ok": False, "error": error or "AI 调用失败"}
     parsed = browse_ai.parse_comment(response.get("summary", ""))
-    return {**parsed, "mid": mid, "model": model}
+    return {**parsed, "mid": mid, "model": model,
+            "reasoning": str(response.get("reasoning") or "")}
 
 
 @router.post("/ai/digest")

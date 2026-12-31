@@ -386,8 +386,9 @@ select.input-modern{cursor:pointer}
 
 /* ===== 响应式 ===== */
 
-/* 平板：左侧栏收窄为图标栏 */
-@media(max-width:900px){
+/* 平板：左侧栏收窄为图标栏（761-900；≤760 是抽屉，宽度由 enhancements.css 定，
+   若此处不限下限，后加载的图标栏 72px 会盖掉抽屉 min(280px,84vw) 只露一条） */
+@media(min-width:761px) and (max-width:900px){
   .sidebar{width:68px;padding:14px 8px}
   .brand-text,.nav-item span:not(.nav-ico){display:none}
   .brand{padding:4px 6px 14px}

@@ -24,8 +24,8 @@ def _extract_ai_content(result: dict) -> str:
     choices = result.get("choices") or []
     if not choices:
         return ""
-    msg = (choices[0] or {}).get("message") or {}
-    return (msg.get("content") or "").strip()
+    from ..ai_service import extract_content
+    return extract_content(result).strip()  # 去掉思考过程，TG 只推正文
 
 
 def call_ai_summary(text: str, topic_name: str = "超话", stream: bool = False) -> dict:
